@@ -22,7 +22,7 @@ autobenches = false
 description = "W-ID Rust SDK connection-token and scoped credential-reference implementation."
 readme = "README.md"
 license = "MIT"
-repository = "https://github.com/W-World-Labs/w-id-sdk"
+repository = "https://git.vibe.wang/W-World-Labs/w-id"
 
 [lib]
 name = "w_id_sdk_core"

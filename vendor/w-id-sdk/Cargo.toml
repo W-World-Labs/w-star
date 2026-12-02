@@ -22,7 +22,7 @@ autobenches = false
 description = "W-ID SDK for Rust projects: W-ID SSO, workspace tenancy, and vault credential references."
 readme = "README.md"
 license = "MIT"
-repository = "https://github.com/W-World-Labs/w-id-sdk"
+repository = "https://git.vibe.wang/W-World-Labs/w-id"
 
 [features]
 aws_lc_rs = ["jsonwebtoken/aws_lc_rs"]

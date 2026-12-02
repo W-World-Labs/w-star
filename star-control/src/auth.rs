@@ -175,8 +175,8 @@ pub async fn callback(
     session.set_path("/");
     session.set_max_age(time::Duration::days(7));
     let jar = jar
-        .remove(Cookie::from(PKCE_COOKIE))
-        .remove(Cookie::from(STATE_COOKIE))
+        .remove(Cookie::build(PKCE_COOKIE).path("/").build())
+        .remove(Cookie::build(STATE_COOKIE).path("/").build())
         .add(session);
     (jar, Redirect::to("/")).into_response()
 }
@@ -209,7 +209,7 @@ pub async fn me(State(st): State<WebState>, jar: CookieJar) -> Response {
 
 /// POST /v1/auth/logout
 pub async fn logout(jar: CookieJar) -> impl IntoResponse {
-    let jar = jar.remove(Cookie::from(SESSION_COOKIE));
+    let jar = jar.remove(Cookie::build(SESSION_COOKIE).path("/").build());
     (jar, Json(serde_json::json!({"ok": true})))
 }
 
