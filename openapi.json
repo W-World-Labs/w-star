@@ -15,7 +15,7 @@
   },
   "servers": [
     {
-      "url": "https://star.myfastools.com",
+      "url": "https://http.vg",
       "description": "主控节点（生产环境）"
     },
     {
@@ -108,8 +108,8 @@
                     {
                       "id": "sz",
                       "node_id": "relay-sz-01",
-                      "domain": "star-sz.myfastools.com",
-                      "ws_url": "wss://star-sz.myfastools.com",
+                      "domain": "http.vg",
+                      "ws_url": "wss://http.vg",
                       "tunnels": 5,
                       "capacity": 1000,
                       "status": "online"
@@ -117,8 +117,8 @@
                     {
                       "id": "hk",
                       "node_id": "relay-hk-01",
-                      "domain": "star-hk.myfastools.com",
-                      "ws_url": "wss://star-hk.myfastools.com",
+                      "domain": "http.vg",
+                      "ws_url": "wss://http.vg",
                       "tunnels": 12,
                       "capacity": 1000,
                       "status": "online"
@@ -147,14 +147,14 @@
                   "tunnels": [
                     {
                       "tunnel_id": "d7fd04ac",
-                      "public_url": "tcp://star-hk.myfastools.com:20001",
+                      "public_url": "tcp://http.vg:20001",
                       "protocol": "Tcp",
                       "created_at_secs_ago": 120,
                       "last_heartbeat_secs_ago": 5
                     },
                     {
                       "tunnel_id": "f8f76a23",
-                      "public_url": "https://f8f76a23.star-hk.myfastools.com",
+                      "public_url": "https://f8f76a23.http.vg",
                       "protocol": "Http",
                       "created_at_secs_ago": 45,
                       "last_heartbeat_secs_ago": 12
@@ -183,8 +183,8 @@
               "example": {
                 "node_id": "relay-hk-01",
                 "region": "hk",
-                "domain": "star-hk.myfastools.com",
-                "ws_url": "wss://star-hk.myfastools.com",
+                "domain": "http.vg",
+                "ws_url": "wss://http.vg",
                 "capacity": 1000
               }
             }
@@ -274,16 +274,16 @@
                     {
                       "node_id": "relay-hk-01",
                       "region": "hk",
-                      "domain": "star-hk.myfastools.com",
-                      "ws_url": "wss://star-hk.myfastools.com",
+                      "domain": "http.vg",
+                      "ws_url": "wss://http.vg",
                       "tunnels": 7,
                       "capacity": 1000
                     },
                     {
                       "node_id": "relay-us-01",
                       "region": "us",
-                      "domain": "star-us.myfastools.com",
-                      "ws_url": "wss://star-us.myfastools.com",
+                      "domain": "http.vg",
+                      "ws_url": "wss://http.vg",
                       "tunnels": 3,
                       "capacity": 1000
                     }
@@ -383,8 +383,8 @@
         "properties": {
           "id": { "type": "string", "description": "区域代码（如 sz=深圳、hk=香港、kr=首尔、us=洛杉矶、sg=新加坡）", "example": "hk" },
           "node_id": { "type": "string", "description": "中继节点标识", "example": "relay-hk-01" },
-          "domain": { "type": "string", "description": "该 relay 的公网域名，HTTP 隧道的子域名会挂在此域名下", "example": "star-hk.myfastools.com" },
-          "ws_url": { "type": "string", "description": "客户端应连接的 WebSocket 地址", "example": "wss://star-hk.myfastools.com" },
+          "domain": { "type": "string", "description": "该 relay 的公网域名，HTTP 隧道的子域名会挂在此域名下", "example": "http.vg" },
+          "ws_url": { "type": "string", "description": "客户端应连接的 WebSocket 地址", "example": "wss://http.vg" },
           "tunnels": { "type": "integer", "description": "当前活跃隧道数", "example": 12 },
           "capacity": { "type": "integer", "description": "节点最大隧道容量", "example": 1000 },
           "status": { "type": "string", "enum": ["online", "offline"], "description": "节点在线状态", "example": "online" }
@@ -409,7 +409,7 @@
         "required": ["tunnel_id", "public_url", "protocol", "created_at_secs_ago", "last_heartbeat_secs_ago"],
         "properties": {
           "tunnel_id": { "type": "string", "description": "隧道唯一标识（8 位 UUID 前缀）", "example": "d7fd04ac" },
-          "public_url": { "type": "string", "description": "分配的公网入口地址。TCP 隧道格式为 `tcp://域名:端口`，HTTP 隧道格式为 `https://子域名.域名`", "example": "tcp://star-hk.myfastools.com:20001" },
+          "public_url": { "type": "string", "description": "分配的公网入口地址。TCP 隧道格式为 `tcp://域名:端口`，HTTP 隧道格式为 `https://子域名.域名`", "example": "tcp://http.vg:20001" },
           "protocol": { "type": "string", "enum": ["Tcp", "Http", "Udp"], "description": "隧道协议类型", "example": "Tcp" },
           "created_at_secs_ago": { "type": "integer", "description": "隧道创建至今的秒数", "example": 120 },
           "last_heartbeat_secs_ago": { "type": "integer", "description": "上次收到客户端心跳至今的秒数。超过 90 秒未心跳的隧道会被自动回收。", "example": 5 }
@@ -422,8 +422,8 @@
         "properties": {
           "node_id": { "type": "string", "description": "节点唯一标识，建议格式 `relay-{region}-{序号}`", "example": "relay-hk-01" },
           "region": { "type": "string", "description": "区域代码", "example": "hk" },
-          "domain": { "type": "string", "description": "该 relay 的公网域名", "example": "star-hk.myfastools.com" },
-          "ws_url": { "type": "string", "description": "客户端 WebSocket 连接地址", "example": "wss://star-hk.myfastools.com" },
+          "domain": { "type": "string", "description": "该 relay 的公网域名", "example": "http.vg" },
+          "ws_url": { "type": "string", "description": "客户端 WebSocket 连接地址", "example": "wss://http.vg" },
           "capacity": { "type": "integer", "description": "最大可承载隧道数（可选，默认 1000）", "example": 1000 }
         }
       },
@@ -456,8 +456,8 @@
         "properties": {
           "node_id": { "type": "string", "description": "节点唯一标识", "example": "relay-hk-01" },
           "region": { "type": "string", "description": "区域代码", "example": "hk" },
-          "domain": { "type": "string", "description": "公网域名", "example": "star-hk.myfastools.com" },
-          "ws_url": { "type": "string", "description": "WebSocket 连接地址", "example": "wss://star-hk.myfastools.com" },
+          "domain": { "type": "string", "description": "公网域名", "example": "http.vg" },
+          "ws_url": { "type": "string", "description": "WebSocket 连接地址", "example": "wss://http.vg" },
           "tunnels": { "type": "integer", "description": "当前活跃隧道数", "example": 7 },
           "capacity": { "type": "integer", "description": "最大隧道容量", "example": 1000 }
         }
@@ -517,7 +517,7 @@
         "properties": {
           "type": { "type": "string", "const": "assigned" },
           "tunnel_id": { "type": "string", "description": "隧道唯一标识", "example": "d7fd04ac" },
-          "public_url": { "type": "string", "description": "分配的公网入口", "example": "tcp://star-hk.myfastools.com:20001" },
+          "public_url": { "type": "string", "description": "分配的公网入口", "example": "tcp://http.vg:20001" },
           "expires_at": { "type": "integer", "description": "Unix 时间戳，隧道过期时间（可选，null 表示不过期）" }
         }
       },

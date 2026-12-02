@@ -15,7 +15,7 @@ pub async fn handler() -> impl IntoResponse {
             }
         },
         "servers": [
-            { "url": "https://star.myfastools.com", "description": "Star control plane" }
+            { "url": "https://http.vg", "description": "Star control plane" }
         ],
         "paths": {
             "/v1/health": {

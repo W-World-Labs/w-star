@@ -91,7 +91,7 @@ pub struct WebhookConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WebConfig {
-    /// Public origin of the control-plane web product, e.g. https://star.myfastools.com.
+    /// Public origin of the control-plane web product, e.g. https://http.vg.
     pub public_url: String,
     /// HS256 secret for signing session JWTs.
     pub jwt_secret: String,
@@ -271,12 +271,12 @@ mod config_tests {
     #[test]
     fn web_config_holds_jwt_and_db() {
         let web = WebConfig {
-            public_url: "https://star.myfastools.com".into(),
+            public_url: "https://http.vg".into(),
             jwt_secret: "secret".into(),
             super_admin_sub: Some("wid_123".into()),
             database_url: "sqlite::memory:".into(),
         };
-        assert_eq!(web.public_url, "https://star.myfastools.com");
+        assert_eq!(web.public_url, "https://http.vg");
         assert!(web.super_admin_sub.is_some());
         assert_eq!(web.jwt_secret, "secret");
         assert_eq!(web.database_url, "sqlite::memory:");

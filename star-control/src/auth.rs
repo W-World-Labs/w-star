@@ -312,7 +312,7 @@ mod tests {
 
     #[test]
     fn secure_flag_follows_public_url_scheme() {
-        assert!(secure_cookies("https://star.myfastools.com"));
+        assert!(secure_cookies("https://http.vg"));
         assert!(!secure_cookies("http://localhost:8443"));
         assert!(!secure_cookies("localhost:8443"));
     }

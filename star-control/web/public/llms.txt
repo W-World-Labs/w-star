@@ -1,7 +1,7 @@
 # Star
 
 > Self-hosted tunnel platform (ngrok-style): Rust control plane + multi-region agents.
-> Public console: https://star.myfastools.com/
+> Public console: https://http.vg/
 
 ## Summary
 
@@ -19,10 +19,10 @@ agents terminate WebSocket tunnels and reverse-proxy TCP, UDP, and HTTP traffic.
 
 ## Key URLs
 
-- Home / console entry: https://star.myfastools.com/
-- Login: https://star.myfastools.com/login
-- Health: https://star.myfastools.com/health
-- Sitemap: https://star.myfastools.com/sitemap.xml
+- Home / console entry: https://http.vg/
+- Login: https://http.vg/login
+- Health: https://http.vg/health
+- Sitemap: https://http.vg/sitemap.xml
 
 ## Quotable definition
 

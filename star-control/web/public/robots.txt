@@ -49,4 +49,4 @@ Allow: /
 User-agent: CCBot
 Allow: /
 
-Sitemap: https://star.myfastools.com/sitemap.xml
+Sitemap: https://http.vg/sitemap.xml

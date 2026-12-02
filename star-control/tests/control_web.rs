@@ -418,7 +418,7 @@ async fn connect_resolves_tunnel_token_to_ws_url() {
         .oneshot({
             let mut r = json_post(
                 "/v1/agents/enroll",
-                serde_json::json!({"name":"edge","region":"us","l2_domain":"a.myfastools.com"}),
+                serde_json::json!({"name":"edge","region":"us","l2_domain":"http.vg"}),
             );
             r.headers_mut()
                 .insert("cookie", acookie.to_string().parse().unwrap());
@@ -430,10 +430,10 @@ async fn connect_resolves_tunnel_token_to_ws_url() {
     let agent_id = j["agent_id"].as_str().unwrap().to_string();
     let token = j["enrollment_token"].as_str().unwrap().to_string();
 
-    let advertised_ws = "wss://a.myfastools.com";
-    let advertised_tcp = "tcp://a.myfastools.com:8843";
-    let advertised_quic = "quic://a.myfastools.com:8844";
-    let advertised_kcp = "kcp://a.myfastools.com:8845";
+    let advertised_ws = "wss://http.vg";
+    let advertised_tcp = "tcp://http.vg:8843";
+    let advertised_quic = "quic://http.vg:8844";
+    let advertised_kcp = "kcp://http.vg:8845";
     let reg = app
         .clone()
         .oneshot(json_post_bearer(
@@ -442,7 +442,7 @@ async fn connect_resolves_tunnel_token_to_ws_url() {
             serde_json::json!({
                 "agent_id": agent_id,
                 "region": "us",
-                "l2_domain": "a.myfastools.com",
+                "l2_domain": "http.vg",
                 "ws_url": advertised_ws,
                 "tcp_url": advertised_tcp,
                 "quic_url": advertised_quic,
@@ -462,7 +462,7 @@ async fn connect_resolves_tunnel_token_to_ws_url() {
         owner.id,
         &agent_id,
         "demo",
-        "https://demo.a.myfastools.com",
+        "https://demo.http.vg",
         "http",
         "TOK",
         1,
@@ -502,7 +502,7 @@ async fn connect_resolves_tunnel_token_to_ws_url() {
         "must return the agent's advertised KCP URL"
     );
     assert_eq!(oj["subdomain"], "demo");
-    assert_eq!(oj["public_url"], "https://demo.a.myfastools.com");
+    assert_eq!(oj["public_url"], "https://demo.http.vg");
     assert_eq!(oj["protocol"], "http");
 
     // Unknown token → 404.
@@ -531,7 +531,7 @@ async fn connect_returns_404_when_agent_offline() {
         owner.id,
         "agent-never-online",
         "demo",
-        "https://demo.a.myfastools.com",
+        "https://demo.http.vg",
         "http",
         "TOK_OFFLINE",
         1,

@@ -68,7 +68,7 @@ export default function Login() {
         <div>
           <h3 className="text-gray-300 font-medium">Is Star public SaaS?</h3>
           <p>
-            This console is the hosted control plane at star.myfastools.com.
+            This console is the hosted control plane at http.vg.
             The stack is designed to be self-hosted; agents register with the
             control plane and terminate tunnel traffic.
           </p>

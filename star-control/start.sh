@@ -1,7 +1,7 @@
 #!/bin/sh
 # Star one-click tunnel installer / launcher.
 #
-#   curl -fsSL https://star.myfastools.com/start.sh | sh -s -- --token <T> --port <P>
+#   curl -fsSL https://http.vg/start.sh | sh -s -- --token <T> --port <P>
 #
 # Downloads the `star` client to ~/.star/bin/star and either runs it in the
 # foreground (default) or installs a persistent systemd service (--service).
@@ -14,7 +14,7 @@
 set -eu
 
 # ── Defaults ────────────────────────────────────────────────────────────────
-CONTROL="https://star.myfastools.com"
+CONTROL="https://http.vg"
 RELEASE_BASE="https://github.com/W-World-Labs/w-star/releases/latest/download"
 TOKEN=""
 PORT=""
@@ -36,7 +36,7 @@ Usage: start.sh --token <T> --port <P> [--service] [--control <url>] [--name <n>
   --port <P>        Local TCP port to expose (required; 1-65535).
   --service         Install + start a persistent systemd service instead of
                     running in the foreground.
-  --control <url>   Control-plane base URL (default: https://star.myfastools.com).
+  --control <url>   Control-plane base URL (default: https://http.vg).
   --name <n>        Service instance name for --service (default: default).
 EOF
     exit 2

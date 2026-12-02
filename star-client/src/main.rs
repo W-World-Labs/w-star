@@ -16,7 +16,7 @@ const DEFAULT_CLIENT_ID: &str = "star-cli";
 /// Fallback WS server (debug / no-control mode)
 const DEFAULT_SERVER: &str = "ws://127.0.0.1:8443";
 /// Default control-plane base URL (used by `star serve` when none is supplied)
-const DEFAULT_CONTROL_URL: &str = "https://star.myfastools.com";
+const DEFAULT_CONTROL_URL: &str = "https://http.vg";
 
 #[derive(Parser)]
 #[command(
@@ -356,18 +356,13 @@ enum HttpPath {
 /// Decide the `star http` dispatch path purely from presence of args.
 ///
 /// - `--server` + `--token` → debug direct path (highest precedence; unchanged).
-/// - else `--token` + a control URL (arg or env) → connect-token path (start.sh).
+/// - else `--token` → connect-token path (start.sh).
 /// - else `--temp` → temporary tunnel (no W-ID).
 /// - else → W-ID login + mint.
-fn select_http_path(
-    has_server: bool,
-    has_token: bool,
-    has_control: bool,
-    force_temp: bool,
-) -> HttpPath {
+fn select_http_path(has_server: bool, has_token: bool, force_temp: bool) -> HttpPath {
     if has_server && has_token {
         HttpPath::DirectServer
-    } else if has_token && has_control && !has_server {
+    } else if has_token {
         HttpPath::ConnectToken
     } else if force_temp {
         HttpPath::TempMint
@@ -615,21 +610,8 @@ async fn main() {
             agent_id,
             temp,
         }) => {
-            // Resolve a control URL up-front (used by connect-token, temp, and
-            // W-ID-mint paths). Prefer the explicit arg, then saved config, then env.
-            let resolved_control = control
-                .clone()
-                .or_else(|| saved.control_url.clone())
-                .or_else(|| std::env::var("STAR_CONTROL_URL").ok());
-
-            // Decide which path to take based purely on which args were supplied
-            // (debug-server / connect-token / temp-mint / W-ID-mint).
-            match select_http_path(
-                server.is_some(),
-                token.is_some(),
-                resolved_control.is_some(),
-                temp,
-            ) {
+            let control_url = effective_http_server(control, server.clone(), &saved);
+            match select_http_path(server.is_some(), token.is_some(), temp) {
                 // Debug mode: --server + --token bypasses control plane entirely.
                 HttpPath::DirectServer => {
                     let server_url = server.as_ref().expect("DirectServer implies --server");
@@ -649,7 +631,6 @@ async fn main() {
                 // Connect-token mode (start.sh): --token + --control, no --server,
                 // no W-ID login. Treat --token as a per-tunnel CONNECT token.
                 HttpPath::ConnectToken => {
-                    let control_url = resolved_control.expect("ConnectToken implies a control URL");
                     let tok = token.as_ref().expect("ConnectToken implies --token");
                     if let Err(e) =
                         connect_tunnel(&control_url, tok, port, &transport, |_| {}).await
@@ -662,8 +643,6 @@ async fn main() {
 
                 // Temporary tunnel: POST /v1/tunnels/temp (no W-ID login).
                 HttpPath::TempMint => {
-                    let control_url =
-                        resolved_control.unwrap_or_else(|| DEFAULT_CONTROL_URL.to_string());
                     let info = match request_temp_tunnel(&control_url).await {
                         Ok(i) => i,
                         Err(e) => {
@@ -713,15 +692,6 @@ async fn main() {
             }
 
             // Control-plane (W-ID-mint) path
-            let control_url = resolved_control.unwrap_or_else(|| {
-                // Derive HTTP control URL from STAR_SERVER_URL if set
-                server
-                    .as_ref()
-                    .or(saved.server_url.as_ref())
-                    .map(|s| ws_to_http(s))
-                    .unwrap_or_else(|| "http://127.0.0.1:9100".to_string())
-            });
-
             // Load W-ID token
             let w_id_token = login::load_token().unwrap_or_else(|| {
                 eprintln!("Not logged in. Run `star login` first.");
@@ -1022,7 +992,7 @@ fn effective_http_server(
                 .or_else(|| saved.server_url.clone())
                 .map(|s| ws_to_http(&s))
         })
-        .unwrap_or_else(|| DEFAULT_SERVER.replace("ws://", "http://"))
+        .unwrap_or_else(|| DEFAULT_CONTROL_URL.to_string())
 }
 
 fn ws_to_http(url: &str) -> String {
@@ -1207,76 +1177,11 @@ mod tests {
     }
 
     #[test]
-    fn select_http_path_direct_server_wins() {
-        // --server + --token → debug direct path, even if a control URL is present.
-        assert_eq!(
-            select_http_path(
-                /*server*/ true, /*token*/ true, /*control*/ true,
-                /*temp*/ false
-            ),
-            HttpPath::DirectServer
-        );
-        assert_eq!(
-            select_http_path(true, true, false, false),
-            HttpPath::DirectServer
-        );
-        // Direct still wins over --temp.
-        assert_eq!(
-            select_http_path(true, true, true, true),
-            HttpPath::DirectServer
-        );
-    }
-
-    #[test]
-    fn select_http_path_connect_token() {
-        // --token + control, no --server → connect-token path (start.sh).
-        assert_eq!(
-            select_http_path(
-                /*server*/ false, /*token*/ true, /*control*/ true,
-                /*temp*/ false
-            ),
-            HttpPath::ConnectToken
-        );
-        // Connect-token also wins over --temp when a token is already supplied.
-        assert_eq!(
-            select_http_path(false, true, true, true),
-            HttpPath::ConnectToken
-        );
-    }
-
-    #[test]
-    fn select_http_path_temp_mint() {
-        assert_eq!(
-            select_http_path(false, false, true, true),
-            HttpPath::TempMint
-        );
-        assert_eq!(
-            select_http_path(false, false, false, true),
-            HttpPath::TempMint
-        );
-    }
-
-    #[test]
-    fn select_http_path_wid_mint_when_no_token() {
-        // No token and no --temp → must log in and mint.
-        assert_eq!(
-            select_http_path(false, false, true, false),
-            HttpPath::WidMint
-        );
-        assert_eq!(
-            select_http_path(false, false, false, false),
-            HttpPath::WidMint
-        );
-    }
-
-    #[test]
-    fn select_http_path_token_without_control_falls_back_to_mint() {
-        // --token but no control URL and no --server → cannot connect-resolve;
-        // fall through to the W-ID-mint path (which derives a default control URL).
-        assert_eq!(
-            select_http_path(false, true, false, false),
-            HttpPath::WidMint
-        );
+    fn select_http_path_precedence() {
+        assert_eq!(select_http_path(true, true, true), HttpPath::DirectServer);
+        assert_eq!(select_http_path(false, true, true), HttpPath::ConnectToken);
+        assert_eq!(select_http_path(false, false, true), HttpPath::TempMint);
+        assert_eq!(select_http_path(false, false, false), HttpPath::WidMint);
     }
 
     #[test]

@@ -2,6 +2,8 @@
 
 W-Star is a self-hosted HTTP, TCP and UDP tunnel service. The control plane handles accounts and tunnel issuance, the agent handles traffic, and the Star client connects a local service to a registered agent.
 
+The hosted control plane is https://http.vg. With a local HTTP service running on port 3000, run `star http 3000 --temp` to open a temporary tunnel, or sign in with `star login` and run `star http 3000`. Self-hosted deployments can override the endpoint with `--control`.
+
 ## Build
 
 Build the dashboard with `npm ci && npm run build` in `star-control/web`, then run `cargo build --workspace --release --locked` from the repository root. The nine shared libraries in `vendor/` are pinned to the versions in Cargo.lock. Their license texts and notices are included alongside the source.

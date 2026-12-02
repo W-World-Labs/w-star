@@ -16,14 +16,14 @@ pub struct AgentConfig {
     pub l2_domain: String,
     /// STAR_AGENT_ADVERTISE_WS — public ws/wss URL clients dial to open tunnels.
     /// Empty => fall back to `ws://{listen}` (only reachable on the local host).
-    /// In real deployments set e.g. `wss://a.myfastools.com`. Clients also
+    /// In real deployments set e.g. `wss://http.vg`. Clients also
     /// accept the explicit `/ws` path for compatibility with older configs.
     pub advertise_ws: String,
     /// STAR_AGENT_TCP_TRANSPORT_LISTEN — optional raw Star transport listener
     /// (for example `127.0.0.1:8843`). Empty disables raw TCP transport.
     pub listen_tcp_transport: Option<String>,
     /// STAR_AGENT_ADVERTISE_TCP — public raw transport URL, for example
-    /// `tcp://a.myfastools.com:8843`. Advertised only when configured.
+    /// `tcp://http.vg:8843`. Advertised only when configured.
     pub advertise_tcp: Option<String>,
     /// STAR_AGENT_QUIC_LISTEN — optional UDP listen address for the TLS 1.3
     /// QUIC carrier. Empty disables QUIC.

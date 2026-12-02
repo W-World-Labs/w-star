@@ -18,7 +18,7 @@ use crate::types::{TunnelHandle, TunnelInfo, TunnelOptions};
 /// use star_proto::message::TunnelProtocol;
 ///
 /// # async fn example() {
-/// let client = StarClient::new("wss://star.myfastools.com/ws", "my-token");
+/// let client = StarClient::new("wss://http.vg/ws", "my-token");
 /// let tunnel = client.create_tunnel(TunnelOptions {
 ///     local_port: 8000,
 ///     protocol: TunnelProtocol::Tcp,

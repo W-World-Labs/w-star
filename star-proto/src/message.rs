@@ -162,7 +162,7 @@ mod tests {
     fn roundtrip_assigned() {
         let msg = ControlMessage::Assigned {
             tunnel_id: "t-abc123".to_string(),
-            public_url: "tcp://star.myfastools.com:28001".to_string(),
+            public_url: "tcp://http.vg:28001".to_string(),
             expires_at: Some(1716700800),
         };
 

@@ -152,7 +152,7 @@ struct OndemandParams {
 ///
 /// Caddy calls this (with `?domain=<fqdn>`) before issuing an on-demand TLS
 /// certificate. We allow (200) iff the requested FQDN is either:
-///   (a) exactly a known agent's L2 apex (e.g. `a.myfastools.com`), or
+///   (a) exactly a known agent's L2 apex (e.g. `http.vg`), or
 ///   (b) `<label>.<l2_domain>` where `label` maps to a real `tunnels` row.
 ///
 /// Anything else gets a 404 so Caddy refuses the cert.
@@ -213,12 +213,12 @@ mod tests {
     async fn ondemand_ask_gate() {
         let (router, db) = crate::test_support::control_router_and_db_for_tests().await;
 
-        // Seed: register an agent with l2_domain = "a.myfastools.com"
+        // Seed: register an agent with l2_domain = "http.vg"
         db.insert_agent(
             "agent-test",
             "test-node",
             "local",
-            "a.myfastools.com",
+            "http.vg",
             "dummy-hash",
             0,
         )
@@ -234,7 +234,7 @@ mod tests {
             user.id,
             "agent-test",
             "myapp",
-            "https://myapp.a.myfastools.com",
+            "https://myapp.http.vg",
             "http",
             "tok_od",
             1,
@@ -256,13 +256,13 @@ mod tests {
         };
 
         // (a) L2 apex → 200
-        assert_eq!(ask("a.myfastools.com").await, StatusCode::OK);
+        assert_eq!(ask("http.vg").await, StatusCode::OK);
 
         // (b) Known tunnel subdomain → 200
-        assert_eq!(ask("myapp.a.myfastools.com").await, StatusCode::OK);
+        assert_eq!(ask("myapp.http.vg").await, StatusCode::OK);
 
         // (c) Unknown subdomain under the right L2 → 404
-        assert_eq!(ask("ghost.a.myfastools.com").await, StatusCode::NOT_FOUND);
+        assert_eq!(ask("ghost.http.vg").await, StatusCode::NOT_FOUND);
 
         // (d) Completely unrelated domain → 404
         assert_eq!(ask("evil.com").await, StatusCode::NOT_FOUND);
