@@ -58,5 +58,6 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = [
     "https://github.com/rust-lang/crates.io-index",
+    "sparse+https://git.vibe.wang/api/packages/W-World-Labs/cargo/",
 ]
 allow-git = []

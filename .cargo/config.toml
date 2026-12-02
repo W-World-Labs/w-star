@@ -1,0 +1,10 @@
+[registries.wid]
+index = "sparse+https://git.vibe.wang/api/packages/W-World-Labs/cargo/"
+
+# Keep public builds independent of private registry credentials.
+[source.wid]
+registry = "sparse+https://git.vibe.wang/api/packages/W-World-Labs/cargo/"
+replace-with = "wid-release-packages"
+
+[source.wid-release-packages]
+local-registry = "vendor/w-id-registry"
