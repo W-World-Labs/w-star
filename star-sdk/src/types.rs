@@ -1,0 +1,42 @@
+use star_proto::message::TunnelProtocol;
+
+#[derive(Debug, Clone)]
+pub struct TunnelOptions {
+    pub local_port: u16,
+    pub protocol: TunnelProtocol,
+    pub region: Option<String>,
+    pub requested_subdomain: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TunnelInfo {
+    pub tunnel_id: String,
+    pub public_url: String,
+    pub protocol: TunnelProtocol,
+}
+
+/// A handle to an active tunnel. Dropping it does NOT close the tunnel;
+/// call `.close()` explicitly for graceful shutdown.
+pub struct TunnelHandle {
+    pub(crate) tunnel_id: String,
+    pub(crate) public_url: String,
+    pub(crate) mux: std::sync::Arc<star_tunnel::Multiplexer>,
+    pub(crate) _heartbeat_task: tokio::task::JoinHandle<()>,
+    pub(crate) _accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl TunnelHandle {
+    pub fn public_url(&self) -> &str {
+        &self.public_url
+    }
+
+    pub fn tunnel_id(&self) -> &str {
+        &self.tunnel_id
+    }
+
+    pub async fn close(self) {
+        self.mux.shutdown().await;
+        self._heartbeat_task.abort();
+        self._accept_task.abort();
+    }
+}

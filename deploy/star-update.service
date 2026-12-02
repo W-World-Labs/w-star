@@ -1,0 +1,9 @@
+[Unit]
+Description=Check and apply a stable Star release
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/w/apps/star/current/star-control self-update
+TimeoutStartSec=10min

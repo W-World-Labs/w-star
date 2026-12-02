@@ -1,0 +1,19 @@
+[package]
+name = "star-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Star client SDK: programmatic tunnel creation for downstream integration (MaaS, etc.)"
+
+[dependencies]
+star-proto = { path = "../star-proto" }
+star-tunnel = { path = "../star-tunnel" }
+tokio = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio-tungstenite = "0.30"
+futures-util = "0.3"

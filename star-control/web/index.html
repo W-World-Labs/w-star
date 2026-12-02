@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+    <!-- Primary SEO (serp-markup-builder) -->
+    <title>Star Tunnel — Self-Hosted ngrok Alternative</title>
+    <meta
+      name="description"
+      content="Star is a self-hosted tunnel platform: W-ID login, free subdomains, multi-region agents, and multiplexed WebSocket tunnels for TCP, UDP, and HTTP. Expose local services securely."
+    />
+    <meta
+      name="keywords"
+      content="tunnel, ngrok alternative, self-hosted tunnel, reverse proxy, free subdomain, WebSocket multiplex, TCP tunnel, HTTP tunnel, W-ID, star control plane"
+    />
+    <link rel="canonical" href="https://star.myfastools.com/" />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <meta name="author" content="W / Star" />
+    <meta name="theme-color" content="#0a0a0b" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Star" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:url" content="https://star.myfastools.com/" />
+    <meta property="og:title" content="Star Tunnel — Self-Hosted ngrok Alternative" />
+    <meta
+      property="og:description"
+      content="Self-hosted tunnels with free subdomains, multi-region agents, and W-ID auth. TCP, UDP, and HTTP over multiplexed WebSockets."
+    />
+    <meta property="og:image" content="https://star.myfastools.com/og.svg" />
+    <meta property="og:image:type" content="image/svg+xml" />
+    <meta property="og:image:alt" content="Star tunnel control plane" />
+
+    <!-- Twitter -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Star Tunnel — Self-Hosted ngrok Alternative" />
+    <meta
+      name="twitter:description"
+      content="Self-hosted tunnels with free subdomains, multi-region agents, and W-ID auth."
+    />
+    <meta name="twitter:image" content="https://star.myfastools.com/og.svg" />
+    <meta name="twitter:image:alt" content="Star tunnel control plane" />
+
+    <!-- JSON-LD: SoftwareApplication + WebSite (AEO / entity) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://star.myfastools.com/#website",
+            "url": "https://star.myfastools.com/",
+            "name": "Star",
+            "description": "Self-hosted tunnel control plane for TCP, UDP, and HTTP with free subdomains and multi-region agents.",
+            "inLanguage": "en",
+            "publisher": { "@id": "https://star.myfastools.com/#org" }
+          },
+          {
+            "@type": "Organization",
+            "@id": "https://star.myfastools.com/#org",
+            "name": "Star",
+            "url": "https://star.myfastools.com/",
+            "logo": {
+              "@type": "ImageObject",
+              "url": "https://star.myfastools.com/og.svg"
+            }
+          },
+          {
+            "@type": "SoftwareApplication",
+            "@id": "https://star.myfastools.com/#app",
+            "name": "Star",
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "Linux, macOS, Windows",
+            "url": "https://star.myfastools.com/",
+            "description": "Star is a self-hosted ngrok-style tunnel platform. Control plane issues tunnel tokens after W-ID login; multi-region agents terminate WebSocket tunnels and reverse-proxy TCP, UDP, and HTTP traffic to free subdomains.",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            },
+            "featureList": [
+              "TCP, UDP, and HTTP tunnels",
+              "Free subdomain assignment",
+              "Multi-region agent cluster",
+              "WebSocket multiplexing (up to 256 streams)",
+              "W-ID OAuth and device-flow login",
+              "Rust control plane and agent binaries"
+            ],
+            "publisher": { "@id": "https://star.myfastools.com/#org" }
+          },
+          {
+            "@type": "FAQPage",
+            "@id": "https://star.myfastools.com/#faq",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "What is Star?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Star is a self-hosted tunnel penetration platform: a Rust control plane plus multi-region agents that expose local services to the public internet with free subdomains, similar to a private ngrok alternative."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How does Star authentication work?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Users sign in with W-ID (OAuth or device flow). The control plane issues tunnel tokens bound to the W-ID user; agents verify those tokens with the control plane on every client connection."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Which protocols does Star support?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Star supports TCP and UDP tunnels on assigned ports and HTTP tunnels routed by free subdomains under regional agent domains, multiplexed over a single WebSocket connection."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+
+    <!-- w-radar-runtime -->
+    <script defer src="/radar-sanitize.js"></script>
+  </head>
+  <body>
+    <!--
+      Crawler shell (geo + on-page): visible in raw HTML before React replaces #root.
+      AI crawlers that do not execute JS still get definition, features, and FAQ.
+    -->
+    <div id="root">
+      <header>
+        <p>⭐ Star</p>
+        <h1>Star — self-hosted tunnel platform (ngrok alternative)</h1>
+      </header>
+      <main>
+        <p>
+          <strong>Star</strong> is a self-hosted tunnel penetration platform built in Rust.
+          Sign in with W-ID, request a free subdomain, and expose local TCP, UDP, or HTTP
+          services through multi-region agents over multiplexed WebSocket tunnels.
+        </p>
+        <h2>What Star does</h2>
+        <ul>
+          <li>Control plane: OAuth login, tunnel token issue, agent registry, verify API, web console</li>
+          <li>Agents: terminate tunnels, reverse-proxy traffic, heartbeat to control</li>
+          <li>Clients: <code>star login</code> + <code>star http</code> (or SDK) to go live</li>
+        </ul>
+        <h2>Key capabilities</h2>
+        <ul>
+          <li>TCP / UDP / HTTP tunnels with free subdomains</li>
+          <li>Up to 256 concurrent logical streams per WebSocket</li>
+          <li>Multi-region agent selection</li>
+          <li>W-ID unified identity and audit-friendly tokens</li>
+        </ul>
+        <h2>FAQ</h2>
+        <h3>What is Star?</h3>
+        <p>
+          Star is a self-hosted ngrok-style tunnel stack: control plane plus agents that
+          publish local services on public subdomains.
+        </p>
+        <h3>How do I sign in?</h3>
+        <p>Use Log in with W on the control plane, or <code>star login</code> device flow from the CLI.</p>
+        <h3>Is the dashboard public?</h3>
+        <p>
+          The product homepage and login are public. Dashboard and tunnel management require
+          an authenticated W-ID session.
+        </p>
+        <p><a href="/login">Open Star login</a></p>
+      </main>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

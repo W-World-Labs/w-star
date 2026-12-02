@@ -1,0 +1,44 @@
+[workspace]
+members = [
+    "star-proto",
+    "star-tunnel",
+    "star-control",
+    "star-agent",
+    "star-telemetry",
+    "star-client",
+    "star-sdk",
+]
+exclude = ["vendor"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.9"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/W-World-Labs/w-star"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rmp-serde = "1"
+bytes = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+quinn = { version = "0.11.11", default-features = false, features = ["platform-verifier", "runtime-tokio", "rustls-ring"] }
+kcp-tokio = "0.7.0"
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
+rustls-platform-verifier = "0.7.0"
+
+# Existing reviewed SQLx adapter permits the actual patched SQLite FFI release.
+# Keep its upstream source and licenses in the owning Radar project.
+[patch.crates-io]
+sqlx-sqlite = { path = "vendor/sqlx-sqlite" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

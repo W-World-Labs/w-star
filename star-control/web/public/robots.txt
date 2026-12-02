@@ -1,0 +1,52 @@
+# Star control plane — crawler policy (default-open for product discovery + AI citation)
+# Technical SEO + GEO (aaron-marketing-skills / technical-seo-checker LLM crawler guide)
+
+User-agent: *
+Allow: /
+Disallow: /v1/
+Disallow: /api/
+Disallow: /health
+
+# Search engines
+User-agent: Googlebot
+Allow: /
+
+User-agent: Bingbot
+Allow: /
+
+# AI search / retrieval (citation surfaces)
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: Claude-SearchBot
+Allow: /
+
+User-agent: Claude-User
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Perplexity-User
+Allow: /
+
+# Training crawlers — allowed for public product docs; API paths still disallowed via *
+User-agent: GPTBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: anthropic-ai
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: CCBot
+Allow: /
+
+Sitemap: https://star.myfastools.com/sitemap.xml

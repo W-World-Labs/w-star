@@ -1,0 +1,13 @@
+[package]
+name = "star-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Star tunnel wire protocol: frame encoding, control messages, serialization"
+
+[dependencies]
+serde = { workspace = true }
+rmp-serde = { workspace = true }
+bytes = { workspace = true }
+thiserror = { workspace = true }

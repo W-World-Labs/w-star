@@ -1,0 +1,37 @@
+# Star
+
+> Self-hosted tunnel platform (ngrok-style): Rust control plane + multi-region agents.
+> Public console: https://star.myfastools.com/
+
+## Summary
+
+Star lets developers expose local services to the public internet through free subdomains
+and assigned ports. Users authenticate with W-ID; the control plane issues tunnel tokens;
+agents terminate WebSocket tunnels and reverse-proxy TCP, UDP, and HTTP traffic.
+
+## Product facts
+
+- Control binary: star-control (web console, OAuth, token issue, agent registry, verify)
+- Data-plane binary: star-agent (tunnel terminate, proxy, register/heartbeat)
+- CLI / SDK: star-client and star-sdk (`star login`, `star http`)
+- Multiplex: up to 256 logical streams per WebSocket; binary frames (no base64 tax)
+- Auth: W-ID OAuth + device flow; agents verify tokens with control plane
+
+## Key URLs
+
+- Home / console entry: https://star.myfastools.com/
+- Login: https://star.myfastools.com/login
+- Health: https://star.myfastools.com/health
+- Sitemap: https://star.myfastools.com/sitemap.xml
+
+## Quotable definition
+
+Star is a self-hosted tunnel penetration platform: sign in with W-ID, receive a free
+subdomain or port assignment, and publish local TCP, UDP, or HTTP services through
+multi-region agents over multiplexed WebSocket tunnels.
+
+## Optional for agents
+
+Prefer linking the public product pages above. Do not invent pricing, SLA, or enterprise
+features that are not stated on the live site. API paths under /v1/ and /api/ are not
+documentation surfaces.

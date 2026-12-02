@@ -1,0 +1,453 @@
+use axum::response::IntoResponse;
+
+pub async fn handler() -> impl IntoResponse {
+    axum::Json(serde_json::json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Star Control API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Star control plane (the single source of truth — the Rust control plane is the only real backend). W-ID OAuth web product, agent registry, and tunnel-token issuance under /v1. Data-plane agents (separate star-agent binary) terminate the /ws tunnel and call back to /v1/control/* with their enrollment-token bearer.",
+            "x-trace-context": {
+                "request-header": "traceparent",
+                "response-header": "traceparent",
+                "format": "W3C Trace Context version 00",
+                "telemetry-route-values": "Static route labels only; request paths and queries are not collected."
+            }
+        },
+        "servers": [
+            { "url": "https://star.myfastools.com", "description": "Star control plane" }
+        ],
+        "paths": {
+            "/v1/health": {
+                "get": {
+                    "summary": "Control-plane health",
+                    "description": "Returns {status, mode:\"control\", version, agents} where `agents` is the count of currently-online agents.",
+                    "responses": {
+                        "200": {
+                            "description": "Health snapshot",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "status": { "type": "string" },
+                                            "mode": { "type": "string", "const": "control" },
+                                            "version": { "type": "string" },
+                                            "agents": { "type": "integer" }
+                                        },
+                                        "required": ["status", "mode", "version", "agents"]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/v1/tunnels": {
+                "get": {
+                    "summary": "List the current user's tunnels (owner-scoped)",
+                    "description": "Auth: locally verified session cookie OR Authorization: Bearer <W-ID access_token>. Verified Bearer identities are cached for at most 300 seconds and never past token exp, with a 4096-entry bound. Opaque or missing-exp tokens use fresh W-ID userinfo without caching.",
+                    "responses": {
+                        "200": { "description": "Owned tunnel records {tunnels,total}" },
+                        "401": { "description": "Anonymous" },
+                        "503": { "description": "W-ID identity service unavailable; retry without forcing a new login" }
+                    }
+                },
+                "post": {
+                    "summary": "Create a tunnel record and mint a W-ID-bound credential",
+                    "description": "Body {subdomain, agent_id, protocol}. Auth: session cookie OR W-ID bearer. Returns {tunnel, authtoken, public_url, ws_url, tcp_url?, quic_url?, kcp_url?}; `authtoken` is the opaque tunnel credential the client sends to the agent, which the agent verifies via /v1/control/tunnels/verify.",
+                    "responses": {
+                        "201": { "description": "Created {tunnel,authtoken,public_url,ws_url,tcp_url?,quic_url?,kcp_url?}" },
+                        "400": { "description": "Unknown or offline agent" },
+                        "401": { "description": "Anonymous" },
+                        "503": { "description": "W-ID identity service unavailable; retry without forcing a new login" },
+                        "409": { "description": "Subdomain taken on agent" }
+                    }
+                }
+            },
+            "/v1/tunnel-setups": {
+                "post": {
+                    "summary": "Mint a short-lived one-time Star tunnel setup code for an existing W-ID account",
+                    "description": "Auth: Authorization: Bearer <W-ID access_token> only; Star validates the token with W-ID and binds the code to that identity. Body {subdomain?}; omitted subdomain receives a random DNS label. Returns {schema_version:'star.tunnel.setup.v1',setup_code,expires_at,subdomain}. The 64-hex setup_code is shown once, valid for 10 minutes, stored only as SHA-256, and can be redeemed once at /v1/tunnel-setups/consume. It is not a W-ID token or a tunnel credential.",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": { "subdomain": { "type": "string", "maxLength": 63 } }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Created setup code",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "schema_version": { "type": "string", "const": "star.tunnel.setup.v1" },
+                                            "setup_code": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                                            "expires_at": { "type": "string", "format": "date-time" },
+                                            "subdomain": { "type": "string" },
+                                            "membership": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "tier": { "type": "string", "const": "member" },
+                                                    "source": { "type": "string", "const": "login-promotion" },
+                                                    "persistent_tunnels": { "type": "boolean", "const": true },
+                                                    "expires_at": { "type": "null" }
+                                                },
+                                                "required": ["tier", "source", "persistent_tunnels", "expires_at"]
+                                            }
+                                        },
+                                        "required": ["schema_version", "setup_code", "expires_at", "subdomain", "membership"]
+                                    }
+                                }
+                            }
+                        },
+                        "400": { "description": "Invalid subdomain" },
+                        "401": { "description": "Missing or invalid W-ID access token" },
+                        "503": { "description": "W-ID identity service unavailable or timed out" }
+                    }
+                }
+            },
+            "/v1/tunnel-setups/consume": {
+                "post": {
+                    "summary": "Redeem a one-time Star tunnel setup code",
+                    "description": "Public bearer capability: body {setup_code}. Atomically consumes a valid, unused code and creates an owner-scoped HTTP tunnel for the W-ID subject that minted it. Returns {schema_version:'star.tunnel.authorization.v1',authtoken,public_url,ws_url,subdomain,tunnel}. The returned authtoken is the long-lived tunnel-only credential, not a W-ID access token. Never log either secret.",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": { "setup_code": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" } },
+                                    "required": ["setup_code"]
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Tunnel authorization created",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "schema_version": { "type": "string", "const": "star.tunnel.authorization.v1" },
+                                            "authtoken": { "type": "string" },
+                                            "public_url": { "type": "string", "format": "uri" },
+                                            "ws_url": { "type": "string", "format": "uri" },
+                                            "subdomain": { "type": "string" },
+                                            "tunnel": { "type": "object" },
+                                            "persistent": { "type": "boolean", "const": true },
+                                            "tunnel_id": { "type": "integer" }
+                                        },
+                                        "required": ["schema_version", "authtoken", "public_url", "ws_url", "subdomain", "tunnel", "persistent", "tunnel_id"]
+                                    }
+                                }
+                            }
+                        },
+                        "400": { "description": "Malformed setup code" },
+                        "404": { "description": "Unknown or already used setup code" },
+                        "410": { "description": "Setup code expired" },
+                        "409": { "description": "Subdomain already taken" },
+                        "429": { "description": "User tunnel quota exceeded" },
+                        "503": { "description": "No online Star agent or temporary control-plane failure" }
+                    }
+                }
+            },
+            "/v1/tunnels/temp": {
+                "post": {
+                    "summary": "Create a guest temporary tunnel (no login)",
+                    "description": "Public; no session required. Body fields optional: {protocol default http, agent_id default auto, subdomain optional random slug}. Persists owner_user_id=0 is_temporary=1 with claim_token + expires_at. Returns {tunnel, authtoken, claim_token, public_url, ws_url, expires_at, is_temporary:true}. Enforces STAR_MAX_TEMP_TUNNELS_GLOBAL / STAR_MAX_TEMP_TUNNELS_PER_IP; disabled when STAR_TEMP_TUNNELS_ENABLED=false.",
+                    "responses": {
+                        "201": { "description": "Created guest tunnel + one-time claim_token" },
+                        "400": { "description": "Unknown or offline agent" },
+                        "403": { "description": "Temporary tunnels disabled" },
+                        "409": { "description": "Subdomain taken on agent" },
+                        "429": { "description": "Global or per-IP temp quota exceeded" }
+                    }
+                }
+            },
+            "/v1/tunnels/claim": {
+                "post": {
+                    "summary": "Claim a temporary tunnel into the logged-in account",
+                    "description": "Auth: session cookie OR W-ID bearer. Body {claim_token}. Finds an unclaimed non-expired temp tunnel, enforces max_tunnels_per_user, then sets owner_user_id, clears is_temporary/claim_token/expires_at. Existing authtoken keeps working. Returns {tunnel}.",
+                    "responses": {
+                        "200": { "description": "Claimed {tunnel}" },
+                        "401": { "description": "Anonymous" },
+                        "503": { "description": "W-ID identity service unavailable; retry without forcing a new login" },
+                        "404": { "description": "Unknown or already-used claim token" },
+                        "409": { "description": "Already claimed (race)" },
+                        "410": { "description": "Claim token expired" },
+                        "429": { "description": "User tunnel quota exceeded" }
+                    }
+                }
+            },
+            "/v1/connect": {
+                "post": {
+                    "summary": "Resolve connection info from a tunnel connection token (no W-ID)",
+                    "description": "Public; no session/agent bearer — the per-tunnel connection token IS the credential. Body {auth_token}. Resolves the tunnel bound to the token, then the online agent that owns it, and returns advertised ws_url plus optional tcp_url/quic_url/kcp_url and the tunnel's subdomain/public_url/protocol. Returns 404 when the token is unknown or the bound agent is offline. The request body and token are never logged.",
+                    "responses": {
+                        "200": {
+                            "description": "Connection info",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "ws_url": { "type": "string" },
+                                            "tcp_url": { "type": ["string", "null"] },
+                                            "quic_url": { "type": ["string", "null"] },
+                                            "kcp_url": { "type": ["string", "null"] },
+                                            "subdomain": { "type": "string" },
+                                            "public_url": { "type": "string" },
+                                            "protocol": { "type": "string" }
+                                        },
+                                        "required": ["ws_url", "subdomain", "public_url", "protocol"]
+                                    }
+                                }
+                            }
+                        },
+                        "404": { "description": "Unknown token or agent offline" }
+                    }
+                }
+            },
+            "/v1/reports": {
+                "post": {
+                    "summary": "Report abuse on a Star tunnel",
+                    "description": "Public endpoint. Body {site,reason,details,screenshot_base64?,screenshot_content_type?}. The site must resolve to a tunnel already stored by Star. Optional PNG/JPEG/WebP evidence is size-limited and stored privately. A report moves the tunnel to manual_review without interrupting traffic.",
+                    "responses": {
+                        "201": { "description": "Report accepted for manual review" },
+                        "400": { "description": "Invalid report or screenshot" },
+                        "404": { "description": "Tunnel not found" },
+                        "429": { "description": "Reporter rate limit exceeded" }
+                    }
+                }
+            },
+            "/v1/admin/moderation": {
+                "get": {
+                    "summary": "List moderation queue, reports, and review history",
+                    "description": "W-ID super-admin session required. Screenshot paths and provider credentials are never returned.",
+                    "responses": {
+                        "200": { "description": "Moderation overview" },
+                        "401": { "description": "Anonymous" },
+                        "503": { "description": "W-ID identity service unavailable; retry without forcing a new login" },
+                        "403": { "description": "Not a super-admin" }
+                    }
+                }
+            },
+            "/v1/admin/moderation/tunnels/{id}/{action}": {
+                "post": {
+                    "summary": "Apply a reversible moderation decision",
+                    "description": "W-ID super-admin session required. action is approve, restore, suspend, reject, or manual-review. Body {reason,screenshot_id?}. Suspended/rejected tunnels are denied on connect and revoked from online Agents by heartbeat.",
+                    "responses": {
+                        "200": { "description": "Decision recorded and enforcement state updated" },
+                        "403": { "description": "Not a super-admin" },
+                        "503": { "description": "W-ID identity service unavailable" }
+                    }
+                }
+            },
+            "/v1/admin/moderation/tunnels/{id}/screenshot": {
+                "post": {
+                    "summary": "Capture private screenshot evidence",
+                    "description": "W-ID super-admin session required. Uses the optional browser-rendering provider and only the Star-generated HTTPS URL loaded from the database.",
+                    "responses": {
+                        "200": { "description": "Screenshot captured" },
+                        "503": { "description": "W-ID identity service or screenshot provider unavailable or not configured" }
+                    }
+                }
+            },
+            "/v1/admin/moderation/screenshots/{id}": {
+                "get": {
+                    "summary": "Read private screenshot evidence",
+                    "description": "W-ID super-admin session required. Returns a validated image with private,no-store cache policy.",
+                    "responses": {
+                        "200": { "description": "Screenshot image" },
+                        "403": { "description": "Not a super-admin" },
+                        "404": { "description": "Evidence not found" },
+                        "503": { "description": "W-ID identity service unavailable" }
+                    }
+                }
+            },
+            "/v1/audit": {
+                "get": {
+                    "summary": "List recent request-audit events for the caller's tunnels",
+                    "description": "Auth: session cookie OR W-ID bearer. Owner-scoped; super-admins see all. Query: limit (1..1000, default 100). Returns {events:[{id,ts,agent_id,subdomain,owner_user_id,wid_sub_hash,method,host,path,status,req_bytes,resp_bytes,latency_ms,caller_ip}], total}. wid_sub_hash is an HMAC-SHA256 of the visitor's W-ID subject (never the raw subject); request/response bodies are never stored.",
+                    "responses": {
+                        "200": { "description": "Audit events {events,total}" },
+                        "401": { "description": "Anonymous" },
+                        "503": { "description": "W-ID identity service unavailable; retry without forcing a new login" }
+                    }
+                }
+            },
+            "/v1/agents": {
+                "get": {
+                    "summary": "List agents and their online status",
+                    "description": "Auth: session cookie OR W-ID bearer. Returns {agents:[{id,name,region,l2_domain,status,last_seen_secs_ago}], total}.",
+                    "responses": {
+                        "200": { "description": "Known agents" },
+                        "401": { "description": "Anonymous" },
+                        "503": { "description": "W-ID identity service unavailable; retry without forcing a new login" }
+                    }
+                }
+            },
+            "/v1/agents/enroll": {
+                "post": {
+                    "summary": "Enroll a new agent (admin only)",
+                    "description": "Admin session (super-admin) required. Body {name, region, l2_domain}. Returns {agent_id, enrollment_token}; the enrollment token is shown only once and stored hashed.",
+                    "responses": {
+                        "201": { "description": "Created {agent_id, enrollment_token}" },
+                        "401": { "description": "Anonymous" },
+                        "403": { "description": "Not an admin" }
+                    }
+                }
+            },
+            "/v1/regions": {
+                "get": {
+                    "summary": "List online agents (region discovery)",
+                    "responses": {
+                        "200": {
+                            "description": "Online agents",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "regions": {
+                                                "type": "array",
+                                                "items": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "id": { "type": "string" },
+                                                        "agent_id": { "type": "string" },
+                                                        "l2_domain": { "type": "string" },
+                                                        "ws_url": { "type": "string" },
+                                                        "tcp_url": { "type": ["string", "null"] },
+                                                        "quic_url": { "type": ["string", "null"] },
+                                                        "kcp_url": { "type": ["string", "null"] },
+                                                        "status": { "type": "string" }
+                                                    },
+                                                    "required": ["id", "agent_id", "l2_domain", "ws_url", "status"]
+                                                }
+                                            }
+                                        },
+                                        "required": ["regions"]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/v1/control/register": {
+                "post": {
+                    "summary": "Agent registers with the control plane",
+                    "description": "Agent auth: Authorization: Bearer <enrollment_token>. Body {agent_id, region, l2_domain, ws_url, tcp_url?, quic_url?, kcp_url?}. Marks the agent online.",
+                    "responses": {
+                        "200": { "description": "Agent registered" },
+                        "401": { "description": "Bad enrollment token" }
+                    }
+                }
+            },
+            "/v1/control/heartbeat": {
+                "post": {
+                    "summary": "Agent heartbeat + active-tunnel report",
+                    "description": "Agent auth (enrollment-token bearer). Body {agent_id, active_subdomains:[..], active_tunnel_ids:[..]}. Refreshes liveness and last_seen, and returns revoked_tunnel_ids so suspended/rejected tunnels are removed online.",
+                    "responses": {
+                        "200": { "description": "Heartbeat accepted with revoked_tunnel_ids" },
+                        "401": { "description": "Bad enrollment token" }
+                    }
+                }
+            },
+            "/v1/control/audit": {
+                "post": {
+                    "summary": "Agent ships request-audit events",
+                    "description": "Agent auth (enrollment-token bearer). Body {agent_id, events:[{ts,subdomain,wid_sub,method,host,path,status,req_bytes,resp_bytes,latency_ms,caller_ip}]}. The agent truncates path to 256B and redacts secret query-param values before sending; bodies are never captured. Control resolves owner_user_id by subdomain and HMACs each wid_sub before persisting. Returns {accepted:n}.",
+                    "responses": {
+                        "200": { "description": "{accepted:n}" },
+                        "401": { "description": "Bad enrollment token" }
+                    }
+                }
+            },
+            "/v1/control/tunnels/verify": {
+                "post": {
+                    "summary": "Verify a client tunnel token (agent admission)",
+                    "description": "Agent auth (enrollment-token bearer). Body {auth_token, subdomain}. Returns {ok:true, wid_sub, subdomain, tunnel_id} when the token matches a tunnel with that subdomain, else {ok:false}.",
+                    "responses": {
+                        "200": { "description": "{ok,wid_sub,subdomain,tunnel_id}" }
+                    }
+                }
+            },
+            "/ws": {
+                "get": {
+                    "summary": "WebSocket tunnel endpoint (served by the agent, not the control plane)",
+                    "description": "WebSocket upgrade endpoint for tunnel clients (wss://<agent>/ws). Served by the star-agent data plane, not the control plane. Not a REST resource; clients hardcode this path, intentionally unversioned.",
+                    "responses": {
+                        "101": { "description": "Switching Protocols (WebSocket upgrade)" }
+                    }
+                }
+            },
+            "/v1/auth/login": {
+                "get": {
+                    "summary": "Begin W-ID OAuth login",
+                    "description": "Sets PKCE+state cookies and 302-redirects to the W-ID authorize endpoint.",
+                    "responses": { "302": { "description": "Redirect to W-ID" } }
+                }
+            },
+            "/v1/auth/callback": {
+                "get": {
+                    "summary": "W-ID OAuth callback",
+                    "description": "Exchanges the authorization code (PKCE), fetches userinfo, upserts the user, sets the session cookie, and 302-redirects to /.",
+                    "responses": { "302": { "description": "Redirect to dashboard" } }
+                }
+            },
+            "/v1/auth/me": {
+                "get": {
+                    "summary": "Current session user",
+                    "description": "Returns the Star product-local free member promotion for every authenticated personal user: {tier:'member',source:'login-promotion',persistent_tunnels:true,expires_at:null}. This membership is independent of platform-admin status and is not a paid organization entitlement.",
+                    "responses": {
+                        "200": {
+                            "description": "Current Star user and product membership",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "id": { "type": "string" },
+                                            "wid_sub": { "type": "string" },
+                                            "is_super_admin": { "type": "boolean" },
+                                            "membership": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "tier": { "type": "string", "const": "member" },
+                                                    "source": { "type": "string", "const": "login-promotion" },
+                                                    "persistent_tunnels": { "type": "boolean", "const": true },
+                                                    "expires_at": { "type": "null" }
+                                                },
+                                                "required": ["tier", "source", "persistent_tunnels", "expires_at"]
+                                            }
+                                        },
+                                        "required": ["id", "wid_sub", "is_super_admin", "membership"]
+                                    }
+                                }
+                            }
+                        },
+                        "401": { "description": "Anonymous" }
+                    }
+                }
+            },
+            "/v1/auth/logout": {
+                "post": {
+                    "summary": "Clear the session cookie",
+                    "responses": { "200": { "description": "Logged out" } }
+                }
+            }
+        }
+    }))
+}

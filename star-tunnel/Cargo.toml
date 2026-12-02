@@ -1,0 +1,29 @@
+[package]
+name = "star-tunnel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Star tunnel engine: multiplexing, transports, stream management"
+
+[dependencies]
+star-proto = { path = "../star-proto" }
+tokio = { workspace = true }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+quinn = { workspace = true }
+kcp-tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-platform-verifier = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+rcgen = "0.13.2"
+criterion = { version = "0.8.2", features = ["async_tokio"] }
+futures-util = "0.3"
+tokio-tungstenite = "0.30"
+
+[[bench]]
+name = "transports"
+harness = false

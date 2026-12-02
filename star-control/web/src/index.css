@@ -1,0 +1,13 @@
+@import "tailwindcss";
+@import "@heroui/styles";
+
+@theme {
+  --color-card: #1a1a2e;
+  --color-accent: #c084fc;
+}
+
+:root {
+  background-color: #0d0d1a;
+  color: #e2e8f0;
+  color-scheme: dark;
+}

@@ -1,0 +1,197 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use star_proto::ControlMessage;
+use star_proto::message::{ClientMetadata, TunnelProtocol};
+use star_tunnel::Multiplexer;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::error::SdkError;
+use crate::transport::SdkWsTransport;
+use crate::types::{TunnelHandle, TunnelInfo, TunnelOptions};
+
+/// Star SDK client for programmatic tunnel creation.
+///
+/// # Example
+/// ```no_run
+/// use star_sdk::{StarClient, TunnelOptions};
+/// use star_proto::message::TunnelProtocol;
+///
+/// # async fn example() {
+/// let client = StarClient::new("wss://star.myfastools.com/ws", "my-token");
+/// let tunnel = client.create_tunnel(TunnelOptions {
+///     local_port: 8000,
+///     protocol: TunnelProtocol::Tcp,
+///     region: None,
+///     requested_subdomain: None,
+/// }).await.unwrap();
+///
+/// println!("Public URL: {}", tunnel.public_url());
+/// # }
+/// ```
+pub struct StarClient {
+    server_url: String,
+    token: String,
+}
+
+impl StarClient {
+    pub fn new(server_url: &str, token: &str) -> Self {
+        Self {
+            server_url: server_url.to_string(),
+            token: token.to_string(),
+        }
+    }
+
+    /// Create a tunnel that forwards traffic from the public URL to a local port.
+    pub async fn create_tunnel(&self, opts: TunnelOptions) -> Result<TunnelHandle, SdkError> {
+        let mux = if self.server_url.starts_with("kcp://") {
+            let transport =
+                star_tunnel::transport::kcp::KcpTransport::connect_url(&self.server_url)
+                    .await
+                    .map_err(SdkError::Tunnel)?;
+            Arc::new(Multiplexer::client(transport))
+        } else if self.server_url.starts_with("quic://") {
+            let transport =
+                star_tunnel::transport::quic::QuicTransport::connect_url(&self.server_url)
+                    .await
+                    .map_err(SdkError::Tunnel)?;
+            Arc::new(Multiplexer::client(transport))
+        } else if let Some(tcp_addr) = self.server_url.strip_prefix("tcp://") {
+            let transport = star_tunnel::transport::tcp::TcpTransport::connect(tcp_addr)
+                .await
+                .map_err(SdkError::Tunnel)?;
+            Arc::new(Multiplexer::client(transport))
+        } else {
+            let transport = SdkWsTransport::connect(&self.server_url)
+                .await
+                .map_err(SdkError::Tunnel)?;
+            Arc::new(Multiplexer::client(transport))
+        };
+
+        // Register
+        let register = ControlMessage::Register {
+            token: self.token.clone(),
+            metadata: Some(ClientMetadata {
+                hostname: std::env::var("HOSTNAME").ok(),
+                os: Some(std::env::consts::OS.to_string()),
+                version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                models: vec![],
+                gpu_info: None,
+                region_preference: opts.region.clone(),
+            }),
+            protocol: Some(opts.protocol),
+            requested_subdomain: opts.requested_subdomain.clone(),
+        };
+
+        mux.send_control(register).await.map_err(SdkError::Tunnel)?;
+
+        // Wait for Assigned
+        let (tunnel_id, public_url) = match mux.recv_control().await.map_err(SdkError::Tunnel)? {
+            ControlMessage::Assigned {
+                tunnel_id,
+                public_url,
+                ..
+            } => (tunnel_id, public_url),
+            ControlMessage::Error { code, message } => {
+                return Err(SdkError::ServerError { code, message });
+            }
+            _ => {
+                return Err(SdkError::TunnelCreationFailed(
+                    "unexpected response".to_string(),
+                ));
+            }
+        };
+
+        // Spawn heartbeat task
+        let mux_hb = mux.clone();
+        let heartbeat_task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let msg = ControlMessage::Heartbeat { metrics: None };
+                if mux_hb.send_control(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Spawn accept task (forwards incoming streams to local port)
+        let mux_accept = mux.clone();
+        let local_port = opts.local_port;
+        let local_protocol = opts.protocol;
+        let accept_task = tokio::spawn(async move {
+            while let Ok(stream) = mux_accept.accept_stream().await {
+                tokio::spawn(async move {
+                    match local_protocol {
+                        TunnelProtocol::Udp => {
+                            let local_addr = format!("127.0.0.1:{local_port}")
+                                .parse()
+                                .expect("valid local UDP address");
+                            let _ = star_tunnel::datagram::bridge_udp_stream_to_local(
+                                stream, local_addr,
+                            )
+                            .await;
+                        }
+                        TunnelProtocol::Tcp | TunnelProtocol::Http => {
+                            bridge_to_local(stream, local_port).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        Ok(TunnelHandle {
+            tunnel_id,
+            public_url,
+            mux,
+            _heartbeat_task: heartbeat_task,
+            _accept_task: accept_task,
+        })
+    }
+
+    /// List active tunnels (requires server-side API support).
+    pub async fn list_tunnels(&self) -> Result<Vec<TunnelInfo>, SdkError> {
+        // This would query the server's REST API
+        Ok(vec![])
+    }
+}
+
+async fn bridge_to_local(stream: star_tunnel::MuxStream, local_port: u16) {
+    let tcp = match tokio::net::TcpStream::connect(format!("127.0.0.1:{}", local_port)).await {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = stream.shutdown().await;
+            return;
+        }
+    };
+
+    let (mut reader, writer) = stream.split();
+    let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp);
+
+    let t1 = tokio::spawn(async move {
+        let mut buf = [0u8; 32768];
+        loop {
+            let n = match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            if tcp_write.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let t2 = tokio::spawn(async move {
+        let mut buf = [0u8; 32768];
+        loop {
+            let n = match tcp_read.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            if writer.write(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let _ = tokio::join!(t1, t2);
+}

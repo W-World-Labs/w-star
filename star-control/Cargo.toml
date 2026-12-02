@@ -1,0 +1,39 @@
+[package]
+name = "star-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Star control plane: W-ID OAuth web product, agent registry, tunnel token issuance"
+
+[lib]
+name = "star_control"
+path = "src/lib.rs"
+
+[[bin]]
+name = "star-control"
+path = "src/main.rs"
+
+[dependencies]
+w-web-kit = { version = "=0.1.10", path = "../vendor/w-web-kit", default-features = false, features = ["health"] }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+star-telemetry = { path = "../star-telemetry" }
+axum = { version = "0.8.9" }
+dashmap = "6"
+uuid = { version = "1", features = ["v4"] }
+w-self-update = { version = "=0.2.4", path = "../vendor/w-self-update" }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "sqlite", "macros"] }
+w-id-sdk = { version = "=1.3.86", path = "../vendor/w-id-sdk", default-features = false, features = ["ring_hmac"] }
+w-crypto = { version = "=0.1.1", path = "../vendor/w-crypto", features = ["hash", "hmac"] }
+axum-extra = { version = "0.12.6", features = ["cookie"] }
+time = "0.3"
+include_dir = "0.7"
+reqwest = { version = "0.13", features = ["json", "rustls-no-provider"], default-features = false }
+base64 = "0.22"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

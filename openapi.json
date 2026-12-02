@@ -1,0 +1,593 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Star 隧道穿透平台 API",
+    "description": "> **注意（2026-05-30 redesign）**:本文件为历史快照,描述早期 `/api/*` + relay 术语的契约。\n> 权威、实时的 OpenAPI 由 **Rust 控制平面**在运行时提供:`GET /openapi.json`(或 `GET /v1/openapi.json`)。\n> 控制平面(Rust)是唯一真身,线上不再有 Cloudflare Worker。数据面节点统一称 **Agent**(原 relay/RelayAG),全线路径为 `/v1/*`。\n\nStar 是分布式隧道穿透平台,支持 HTTP/TCP 协议穿透与多区域 Agent。\n\n## 架构\n\n- **控制平面(star-control)**:W-ID OAuth Web 产品 + Agent 注册表 + 隧道 token 签发 + verify 端点。唯一真身。\n- **Agent(star-agent,= 原 relay)**:数据面节点,终结 `/ws` 隧道、反代流量,以 enrollment-token 向控制平面 `/v1/control/*` 注册与心跳。\n\n## 使用流程\n\n1. `star login`(W-ID device flow)→ 拿 W-ID access_token。\n2. `POST /v1/tunnels`(W-ID bearer)→ 拿 `authtoken` + `public_url` + 目标 Agent `ws_url`。\n3. 客户端连 Agent `/ws`,发 `Register{token, requested_subdomain}`;Agent 调 `POST /v1/control/tunnels/verify` 准入。\n4. 隧道激活,外部流量经公网入口 → Agent → 隧道 → 客户端本地服务。\n\n## 认证\n\n用户态端点(`/v1/tunnels`、`/v1/agents`)接受 session cookie 或 `Authorization: Bearer <W-ID access_token>`;Agent 控制端点用 enrollment-token bearer。区域发现与健康检查无需认证。",
+    "version": "0.1.0",
+    "contact": {
+      "name": "W 平台",
+      "url": "https://github.com/W-World-Labs/w-star"
+    },
+    "license": {
+      "name": "MIT",
+      "url": "https://opensource.org/licenses/MIT"
+    }
+  },
+  "servers": [
+    {
+      "url": "https://star.myfastools.com",
+      "description": "主控节点（生产环境）"
+    },
+    {
+      "url": "http://127.0.0.1:18500",
+      "description": "主控节点（本地开发）"
+    },
+    {
+      "url": "http://127.0.0.1:18501",
+      "description": "中继节点示例（本地开发）"
+    }
+  ],
+  "tags": [
+    {
+      "name": "公共接口",
+      "description": "无需认证，面向所有客户端开放的接口"
+    },
+    {
+      "name": "主控管理",
+      "description": "主控节点上的管理接口，用于 relay 节点注册和集群监控"
+    },
+    {
+      "name": "中继节点",
+      "description": "中继节点上的接口，用于隧道管理和流量转发"
+    },
+    {
+      "name": "隧道协议",
+      "description": "WebSocket 上的二进制帧隧道协议"
+    }
+  ],
+  "paths": {
+    "/api/health": {
+      "get": {
+        "tags": ["公共接口"],
+        "summary": "健康检查",
+        "description": "返回当前节点的运行状态。主控节点和中继节点的返回结构略有不同：主控返回在线 relay 数量，中继返回活跃隧道数量。",
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "description": "节点运行正常",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    { "$ref": "#/components/schemas/ControlPlaneHealth" },
+                    { "$ref": "#/components/schemas/RelayHealth" }
+                  ]
+                },
+                "examples": {
+                  "control": {
+                    "summary": "主控节点响应",
+                    "value": {
+                      "status": "ok",
+                      "mode": "control",
+                      "version": "0.1.0",
+                      "relay_nodes": 5
+                    }
+                  },
+                  "relay": {
+                    "summary": "中继节点响应",
+                    "value": {
+                      "status": "ok",
+                      "mode": "relay",
+                      "version": "0.1.0",
+                      "node_id": "relay-hk-01",
+                      "region": "hk",
+                      "tunnels": 3
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/regions": {
+      "get": {
+        "tags": ["公共接口"],
+        "summary": "查询可用区域列表",
+        "description": "返回所有在线中继节点的区域信息。客户端使用此接口发现可用区域，选择后直连对应 relay 的 WebSocket 地址。\n\n在主控节点上调用时，返回所有已注册的 relay 节点；在中继节点上调用时，若该 relay 配置了主控地址，会代理转发到主控获取完整列表，否则仅返回自身信息。",
+        "operationId": "listRegions",
+        "responses": {
+          "200": {
+            "description": "可用区域列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RegionsResponse" },
+                "example": {
+                  "regions": [
+                    {
+                      "id": "sz",
+                      "node_id": "relay-sz-01",
+                      "domain": "star-sz.myfastools.com",
+                      "ws_url": "wss://star-sz.myfastools.com",
+                      "tunnels": 5,
+                      "capacity": 1000,
+                      "status": "online"
+                    },
+                    {
+                      "id": "hk",
+                      "node_id": "relay-hk-01",
+                      "domain": "star-hk.myfastools.com",
+                      "ws_url": "wss://star-hk.myfastools.com",
+                      "tunnels": 12,
+                      "capacity": 1000,
+                      "status": "online"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tunnels": {
+      "get": {
+        "tags": ["中继节点"],
+        "summary": "查询活跃隧道列表",
+        "description": "返回当前中继节点上所有活跃的隧道连接。仅在中继节点上可用。",
+        "operationId": "listTunnels",
+        "responses": {
+          "200": {
+            "description": "活跃隧道列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TunnelsResponse" },
+                "example": {
+                  "tunnels": [
+                    {
+                      "tunnel_id": "d7fd04ac",
+                      "public_url": "tcp://star-hk.myfastools.com:20001",
+                      "protocol": "Tcp",
+                      "created_at_secs_ago": 120,
+                      "last_heartbeat_secs_ago": 5
+                    },
+                    {
+                      "tunnel_id": "f8f76a23",
+                      "public_url": "https://f8f76a23.star-hk.myfastools.com",
+                      "protocol": "Http",
+                      "created_at_secs_ago": 45,
+                      "last_heartbeat_secs_ago": 12
+                    }
+                  ],
+                  "total": 2
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/control/register": {
+      "post": {
+        "tags": ["主控管理"],
+        "summary": "注册中继节点",
+        "description": "中继节点启动后调用此接口向主控注册自身信息。注册成功后，该 relay 会出现在 `/api/regions` 的返回结果中，供客户端发现和连接。\n\n中继节点需持续发送心跳（`/api/control/heartbeat`）保持在线状态，超过 60 秒未心跳的节点将被自动移除。",
+        "operationId": "registerRelayNode",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RegisterNodeRequest" },
+              "example": {
+                "node_id": "relay-hk-01",
+                "region": "hk",
+                "domain": "star-hk.myfastools.com",
+                "ws_url": "wss://star-hk.myfastools.com",
+                "capacity": 1000
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "注册成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["status"],
+                  "properties": {
+                    "status": { "type": "string", "example": "registered" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/control/heartbeat": {
+      "post": {
+        "tags": ["主控管理"],
+        "summary": "中继节点心跳",
+        "description": "中继节点每 15 秒调用一次，上报自身存活状态及当前隧道数量。主控据此维护在线节点列表，超过 60 秒未收到心跳的节点将被标记为离线并从区域列表中移除。",
+        "operationId": "relayHeartbeat",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/HeartbeatRequest" },
+              "example": {
+                "node_id": "relay-hk-01",
+                "tunnels": 7
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "心跳确认",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["status"],
+                  "properties": {
+                    "status": { "type": "string", "example": "ok" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": {
+            "description": "节点未注册。需先调用 `/api/control/register` 注册。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" },
+                "example": { "error": "node not registered" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/control/nodes": {
+      "get": {
+        "tags": ["主控管理"],
+        "summary": "查询所有中继节点（管理员）",
+        "description": "返回主控已知的所有中继节点信息，包括节点 ID、区域、当前隧道数和容量上限。此接口需要认证，用于运维监控。",
+        "operationId": "listRelayNodes",
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "中继节点列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/NodesResponse" },
+                "example": {
+                  "nodes": [
+                    {
+                      "node_id": "relay-hk-01",
+                      "region": "hk",
+                      "domain": "star-hk.myfastools.com",
+                      "ws_url": "wss://star-hk.myfastools.com",
+                      "tunnels": 7,
+                      "capacity": 1000
+                    },
+                    {
+                      "node_id": "relay-us-01",
+                      "region": "us",
+                      "domain": "star-us.myfastools.com",
+                      "ws_url": "wss://star-us.myfastools.com",
+                      "tunnels": 3,
+                      "capacity": 1000
+                    }
+                  ],
+                  "total": 2
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/ws": {
+      "get": {
+        "tags": ["隧道协议"],
+        "summary": "WebSocket 隧道连接端点",
+        "description": "客户端通过此端点建立 WebSocket 连接，进入 Star 二进制帧隧道协议。连接建立后需在 10 秒内发送 Register 控制消息完成注册，否则服务端将断开连接。\n\n## 连接流程\n\n1. 客户端发起 WebSocket 升级请求到 `/ws`\n2. 连接建立后，客户端发送 `Register` 控制消息（包含认证 token、协议类型等）\n3. 服务端验证通过后返回 `Assigned` 消息（包含分配的隧道 ID 和公网地址）\n4. 此后客户端需每 30 秒发送 `Heartbeat` 消息保活\n5. 当外部流量到达公网入口时，服务端通过 Data 帧将流量推送给客户端\n6. 客户端将数据转发到本地服务，并将响应数据通过 Data 帧回传\n\n## 帧格式\n\n所有通信使用二进制帧，帧头固定 8 字节：\n\n| 字段 | 长度 | 说明 |\n|------|------|------|\n| stream_id | 4 字节 | 逻辑流 ID（0 为控制通道） |\n| type | 1 字节 | 0=Control, 1=Data, 2=Heartbeat, 3=Close |\n| flags | 1 字节 | FIN=0x01, ACK=0x02, RST=0x04 |\n| length | 2 字节 | 载荷长度（最大 65535） |\n\n控制消息（stream_id=0）的载荷使用 MessagePack 序列化。",
+        "operationId": "wsConnect",
+        "parameters": [
+          {
+            "name": "Upgrade",
+            "in": "header",
+            "required": true,
+            "schema": { "type": "string", "enum": ["websocket"] },
+            "description": "WebSocket 升级头"
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "协议切换成功，WebSocket 连接已建立。后续通信遵循 Star 二进制帧协议。"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Bearer Token 认证。服务端通过 `STAR_AUTH_TOKENS` 环境变量配置允许的 token 列表（逗号分隔）。"
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "认证失败：未提供 token 或 token 无效",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorResponse" },
+            "example": { "error": "unauthorized" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "ControlPlaneHealth": {
+        "type": "object",
+        "description": "主控节点的健康状态",
+        "required": ["status", "mode", "version", "relay_nodes"],
+        "properties": {
+          "status": { "type": "string", "description": "运行状态", "example": "ok" },
+          "mode": { "type": "string", "enum": ["control"], "description": "节点模式", "example": "control" },
+          "version": { "type": "string", "description": "软件版本", "example": "0.1.0" },
+          "relay_nodes": { "type": "integer", "description": "当前在线中继节点数量", "example": 5 }
+        }
+      },
+      "RelayHealth": {
+        "type": "object",
+        "description": "中继节点的健康状态",
+        "required": ["status", "mode", "version", "node_id", "region", "tunnels"],
+        "properties": {
+          "status": { "type": "string", "description": "运行状态", "example": "ok" },
+          "mode": { "type": "string", "enum": ["relay"], "description": "节点模式", "example": "relay" },
+          "version": { "type": "string", "description": "软件版本", "example": "0.1.0" },
+          "node_id": { "type": "string", "description": "节点唯一标识", "example": "relay-hk-01" },
+          "region": { "type": "string", "description": "所属区域代码", "example": "hk" },
+          "tunnels": { "type": "integer", "description": "当前活跃隧道数量", "example": 3 }
+        }
+      },
+      "RegionsResponse": {
+        "type": "object",
+        "description": "区域列表响应",
+        "required": ["regions"],
+        "properties": {
+          "regions": {
+            "type": "array",
+            "description": "所有在线区域",
+            "items": { "$ref": "#/components/schemas/Region" }
+          }
+        }
+      },
+      "Region": {
+        "type": "object",
+        "description": "单个区域（中继节点）的信息",
+        "required": ["id", "node_id", "domain", "ws_url", "status"],
+        "properties": {
+          "id": { "type": "string", "description": "区域代码（如 sz=深圳、hk=香港、kr=首尔、us=洛杉矶、sg=新加坡）", "example": "hk" },
+          "node_id": { "type": "string", "description": "中继节点标识", "example": "relay-hk-01" },
+          "domain": { "type": "string", "description": "该 relay 的公网域名，HTTP 隧道的子域名会挂在此域名下", "example": "star-hk.myfastools.com" },
+          "ws_url": { "type": "string", "description": "客户端应连接的 WebSocket 地址", "example": "wss://star-hk.myfastools.com" },
+          "tunnels": { "type": "integer", "description": "当前活跃隧道数", "example": 12 },
+          "capacity": { "type": "integer", "description": "节点最大隧道容量", "example": 1000 },
+          "status": { "type": "string", "enum": ["online", "offline"], "description": "节点在线状态", "example": "online" }
+        }
+      },
+      "TunnelsResponse": {
+        "type": "object",
+        "description": "隧道列表响应",
+        "required": ["tunnels", "total"],
+        "properties": {
+          "tunnels": {
+            "type": "array",
+            "description": "活跃隧道列表",
+            "items": { "$ref": "#/components/schemas/Tunnel" }
+          },
+          "total": { "type": "integer", "description": "隧道总数", "example": 2 }
+        }
+      },
+      "Tunnel": {
+        "type": "object",
+        "description": "单条隧道的状态信息",
+        "required": ["tunnel_id", "public_url", "protocol", "created_at_secs_ago", "last_heartbeat_secs_ago"],
+        "properties": {
+          "tunnel_id": { "type": "string", "description": "隧道唯一标识（8 位 UUID 前缀）", "example": "d7fd04ac" },
+          "public_url": { "type": "string", "description": "分配的公网入口地址。TCP 隧道格式为 `tcp://域名:端口`，HTTP 隧道格式为 `https://子域名.域名`", "example": "tcp://star-hk.myfastools.com:20001" },
+          "protocol": { "type": "string", "enum": ["Tcp", "Http", "Udp"], "description": "隧道协议类型", "example": "Tcp" },
+          "created_at_secs_ago": { "type": "integer", "description": "隧道创建至今的秒数", "example": 120 },
+          "last_heartbeat_secs_ago": { "type": "integer", "description": "上次收到客户端心跳至今的秒数。超过 90 秒未心跳的隧道会被自动回收。", "example": 5 }
+        }
+      },
+      "RegisterNodeRequest": {
+        "type": "object",
+        "description": "中继节点注册请求体",
+        "required": ["node_id", "region", "domain", "ws_url"],
+        "properties": {
+          "node_id": { "type": "string", "description": "节点唯一标识，建议格式 `relay-{region}-{序号}`", "example": "relay-hk-01" },
+          "region": { "type": "string", "description": "区域代码", "example": "hk" },
+          "domain": { "type": "string", "description": "该 relay 的公网域名", "example": "star-hk.myfastools.com" },
+          "ws_url": { "type": "string", "description": "客户端 WebSocket 连接地址", "example": "wss://star-hk.myfastools.com" },
+          "capacity": { "type": "integer", "description": "最大可承载隧道数（可选，默认 1000）", "example": 1000 }
+        }
+      },
+      "HeartbeatRequest": {
+        "type": "object",
+        "description": "中继节点心跳请求体",
+        "required": ["node_id", "tunnels"],
+        "properties": {
+          "node_id": { "type": "string", "description": "节点唯一标识", "example": "relay-hk-01" },
+          "tunnels": { "type": "integer", "description": "当前活跃隧道数量", "example": 7 }
+        }
+      },
+      "NodesResponse": {
+        "type": "object",
+        "description": "中继节点列表响应（管理员接口）",
+        "required": ["nodes", "total"],
+        "properties": {
+          "nodes": {
+            "type": "array",
+            "description": "所有已注册且在线的中继节点",
+            "items": { "$ref": "#/components/schemas/RelayNode" }
+          },
+          "total": { "type": "integer", "description": "节点总数", "example": 5 }
+        }
+      },
+      "RelayNode": {
+        "type": "object",
+        "description": "中继节点完整信息",
+        "required": ["node_id", "region", "domain", "ws_url", "tunnels", "capacity"],
+        "properties": {
+          "node_id": { "type": "string", "description": "节点唯一标识", "example": "relay-hk-01" },
+          "region": { "type": "string", "description": "区域代码", "example": "hk" },
+          "domain": { "type": "string", "description": "公网域名", "example": "star-hk.myfastools.com" },
+          "ws_url": { "type": "string", "description": "WebSocket 连接地址", "example": "wss://star-hk.myfastools.com" },
+          "tunnels": { "type": "integer", "description": "当前活跃隧道数", "example": 7 },
+          "capacity": { "type": "integer", "description": "最大隧道容量", "example": 1000 }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "description": "错误响应",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string", "description": "错误描述", "example": "unauthorized" }
+        }
+      },
+      "ControlMessage": {
+        "type": "object",
+        "description": "WebSocket 隧道控制消息（通过 stream_id=0 的 Control 帧传输，载荷使用 MessagePack 编码）",
+        "oneOf": [
+          { "$ref": "#/components/schemas/RegisterMessage" },
+          { "$ref": "#/components/schemas/AssignedMessage" },
+          { "$ref": "#/components/schemas/HeartbeatMessage" },
+          { "$ref": "#/components/schemas/HeartbeatAckMessage" },
+          { "$ref": "#/components/schemas/NewStreamMessage" },
+          { "$ref": "#/components/schemas/StreamCloseMessage" },
+          { "$ref": "#/components/schemas/ShutdownMessage" },
+          { "$ref": "#/components/schemas/ErrorMessage" }
+        ],
+        "discriminator": {
+          "propertyName": "type"
+        }
+      },
+      "RegisterMessage": {
+        "type": "object",
+        "description": "客户端→服务端：注册隧道。连接建立后 10 秒内必须发送此消息。",
+        "required": ["type", "token"],
+        "properties": {
+          "type": { "type": "string", "const": "register" },
+          "token": { "type": "string", "description": "认证令牌" },
+          "metadata": {
+            "type": "object",
+            "description": "客户端元数据（可选）",
+            "properties": {
+              "hostname": { "type": "string", "description": "客户端主机名" },
+              "os": { "type": "string", "description": "操作系统" },
+              "version": { "type": "string", "description": "客户端版本号" },
+              "models": { "type": "array", "items": { "type": "string" }, "description": "模型列表（MaaS worker 模式下由 vLLM 自动发现）" },
+              "gpu_info": { "type": "string", "description": "GPU 型号信息" },
+              "region_preference": { "type": "string", "description": "偏好区域" }
+            }
+          },
+          "protocol": { "type": "string", "enum": ["tcp", "udp", "http"], "description": "请求的隧道协议类型，默认 tcp" },
+          "requested_subdomain": { "type": "string", "description": "期望的子域名（HTTP 模式下，可选，可能被拒绝）" }
+        }
+      },
+      "AssignedMessage": {
+        "type": "object",
+        "description": "服务端→客户端：隧道分配成功，返回公网入口地址。",
+        "required": ["type", "tunnel_id", "public_url"],
+        "properties": {
+          "type": { "type": "string", "const": "assigned" },
+          "tunnel_id": { "type": "string", "description": "隧道唯一标识", "example": "d7fd04ac" },
+          "public_url": { "type": "string", "description": "分配的公网入口", "example": "tcp://star-hk.myfastools.com:20001" },
+          "expires_at": { "type": "integer", "description": "Unix 时间戳，隧道过期时间（可选，null 表示不过期）" }
+        }
+      },
+      "HeartbeatMessage": {
+        "type": "object",
+        "description": "客户端→服务端：心跳保活（建议每 30 秒发送一次）。可携带负载指标供调度决策。",
+        "required": ["type"],
+        "properties": {
+          "type": { "type": "string", "const": "heartbeat" },
+          "metrics": {
+            "type": "object",
+            "description": "负载指标（可选，MaaS worker 模式下推荐上报）",
+            "properties": {
+              "gpu_utilization": { "type": "number", "description": "GPU 利用率（0.0~1.0）", "example": 0.73 },
+              "memory_used_mb": { "type": "integer", "description": "已使用显存（MB）", "example": 24000 },
+              "pending_requests": { "type": "integer", "description": "排队中的推理请求数", "example": 2 },
+              "active_streams": { "type": "integer", "description": "活跃的多路复用流数", "example": 5 }
+            }
+          }
+        }
+      },
+      "HeartbeatAckMessage": {
+        "type": "object",
+        "description": "服务端→客户端：心跳确认。",
+        "required": ["type", "server_time"],
+        "properties": {
+          "type": { "type": "string", "const": "heartbeat_ack" },
+          "server_time": { "type": "integer", "description": "服务端当前 Unix 时间戳", "example": 1748246400 }
+        }
+      },
+      "NewStreamMessage": {
+        "type": "object",
+        "description": "服务端→客户端：新的外部连接到达，通知客户端准备接收数据。后续该 stream_id 的 Data 帧即为该连接的双向流量。",
+        "required": ["type", "stream_id", "remote_addr", "protocol"],
+        "properties": {
+          "type": { "type": "string", "const": "new_stream" },
+          "stream_id": { "type": "integer", "description": "分配的逻辑流 ID" },
+          "remote_addr": { "type": "string", "description": "外部客户端的来源地址", "example": "203.0.113.42:54321" },
+          "protocol": { "type": "string", "enum": ["tcp", "udp", "http"], "description": "该连接的协议类型" }
+        }
+      },
+      "StreamCloseMessage": {
+        "type": "object",
+        "description": "双向：关闭指定逻辑流。",
+        "required": ["type", "stream_id", "reason"],
+        "properties": {
+          "type": { "type": "string", "const": "stream_close" },
+          "stream_id": { "type": "integer", "description": "要关闭的流 ID" },
+          "reason": { "type": "string", "enum": ["normal", "timeout", "error", "server_shutdown", "evicted"], "description": "关闭原因" }
+        }
+      },
+      "ShutdownMessage": {
+        "type": "object",
+        "description": "双向：通知对端即将断开连接，进行优雅关闭。",
+        "required": ["type", "reason"],
+        "properties": {
+          "type": { "type": "string", "const": "shutdown" },
+          "reason": { "type": "string", "description": "关闭原因说明", "example": "client shutting down" }
+        }
+      },
+      "ErrorMessage": {
+        "type": "object",
+        "description": "双向：错误通知。常见错误码：4001=认证失败，4002=配额超限，5001=服务器内部错误。",
+        "required": ["type", "code", "message"],
+        "properties": {
+          "type": { "type": "string", "const": "error" },
+          "code": { "type": "integer", "description": "错误码", "example": 4001 },
+          "message": { "type": "string", "description": "错误描述", "example": "unauthorized" }
+        }
+      }
+    }
+  }
+}

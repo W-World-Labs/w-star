@@ -1,0 +1,58 @@
+name: Star release
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - run: npm ci && npm run build
+        working-directory: star-control/web
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy --target x86_64-unknown-linux-musl
+          rustup override set 1.96.0
+          cargo fmt $(for dir in star-*/Cargo.toml; do basename "$(dirname "$dir")" | sed "s/^/-p /"; done) --check
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          bash scripts/check-dependency-graphs.sh "$PWD" "$RUNNER_TEMP/graphs"
+          cargo test --workspace --all-features --locked
+          cargo clean
+          CARGO_PROFILE_RELEASE_STRIP=debuginfo cargo build --workspace --locked --release --target x86_64-unknown-linux-musl
+          python3 scripts/package.py release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: star-linux-amd64
+          path: release/
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: star-linux-amd64
+          path: release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+          (cd release && sha256sum -c SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "W-Star $version" --generate-notes release/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false

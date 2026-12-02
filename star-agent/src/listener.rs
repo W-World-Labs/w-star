@@ -1,0 +1,88 @@
+use axum::extract::ws::{Message, WebSocket};
+use bytes::BytesMut;
+use futures_util::{SinkExt, StreamExt};
+use star_proto::Frame;
+use star_tunnel::TunnelError;
+use star_tunnel::transport::Transport;
+use tokio::sync::mpsc;
+
+/// WebSocket-based transport for star-tunnel multiplexer.
+pub struct WsTransport {
+    frame_tx: mpsc::Sender<Frame>,
+    frame_rx: mpsc::Receiver<Frame>,
+    alive: bool,
+}
+
+impl WsTransport {
+    /// Wrap an axum WebSocket into a star-tunnel Transport.
+    /// Spawns background tasks for read/write conversion.
+    pub fn from_axum_ws(ws: WebSocket) -> Self {
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Frame>(128);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Frame>(128);
+
+        // Read loop: WS messages → Frames
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws_stream.next().await {
+                match msg {
+                    Message::Binary(data) => {
+                        let mut buf = BytesMut::from(data.as_ref());
+                        while let Ok(Some(frame)) = Frame::decode(&mut buf) {
+                            if inbound_tx.send(frame).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Message::Close(_) => return,
+                    _ => {}
+                }
+            }
+        });
+
+        // Write loop: Frames → WS messages
+        tokio::spawn(async move {
+            while let Some(frame) = outbound_rx.recv().await {
+                let mut buf = BytesMut::new();
+                frame.encode(&mut buf);
+                if ws_sink
+                    .send(Message::Binary(buf.freeze().to_vec().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+
+        Self {
+            frame_tx: outbound_tx,
+            frame_rx: inbound_rx,
+            alive: true,
+        }
+    }
+}
+
+impl Transport for WsTransport {
+    async fn send_frame(&mut self, frame: Frame) -> Result<(), TunnelError> {
+        self.frame_tx
+            .send(frame)
+            .await
+            .map_err(|_| TunnelError::ConnectionClosed)
+    }
+
+    async fn recv_frame(&mut self) -> Result<Frame, TunnelError> {
+        self.frame_rx
+            .recv()
+            .await
+            .ok_or(TunnelError::ConnectionClosed)
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive
+    }
+
+    async fn close(&mut self) -> Result<(), TunnelError> {
+        self.alive = false;
+        Ok(())
+    }
+}
