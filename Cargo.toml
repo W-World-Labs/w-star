@@ -12,7 +12,7 @@ exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "1.0.11"
+version = "1.0.12"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/W-World-Labs/w-star"
