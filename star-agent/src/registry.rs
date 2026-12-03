@@ -103,6 +103,7 @@ impl AgentRegistry {
                 // harmless and expires on its own (no async signaling needed here).
                 let sub = match requested_subdomain.filter(|s| !s.is_empty()) {
                     Some(sub) => {
+                        let sub = sub.to_ascii_lowercase();
                         if let Some(old_id) = self
                             .subdomain_index
                             .get(&sub)
@@ -427,7 +428,7 @@ mod tests {
                 "tok-b".to_string(),
                 TunnelProtocol::Http,
                 None,
-                Some("hello".to_string()),
+                Some("Hello".to_string()),
                 Some("wid_b".to_string()),
             )
             .unwrap();
