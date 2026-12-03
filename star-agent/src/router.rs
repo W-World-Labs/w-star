@@ -673,11 +673,14 @@ async fn remove_udp_peer_if_current(sessions: &UdpPeerSessions, peer: SocketAddr
 
 fn extract_subdomain(host: &str, domain: &str) -> Option<String> {
     let host = host.split(':').next().unwrap_or(host);
-    if host == domain {
-        return None;
-    }
-    host.strip_suffix(&format!(".{}", domain))
-        .map(|s| s.to_string())
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let domain = domain
+        .strip_suffix('.')
+        .unwrap_or(domain)
+        .to_ascii_lowercase();
+    host.strip_suffix(&format!(".{domain}"))
+        .filter(|sub| !sub.is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -699,6 +702,10 @@ mod tests {
         );
         assert_eq!(
             extract_subdomain("abc.star.example.com:443", "star.example.com"),
+            Some("abc".to_string())
+        );
+        assert_eq!(
+            extract_subdomain("AbC.STAR.example.com.:443", "Star.Example.com."),
             Some("abc".to_string())
         );
     }
