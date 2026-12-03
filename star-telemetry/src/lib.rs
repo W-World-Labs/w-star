@@ -70,7 +70,6 @@ pub struct Telemetry {
 struct Inner {
     tx: mpsc::Sender<Event>,
     service: String,
-    release: String,
     environment: String,
 }
 
@@ -118,10 +117,6 @@ impl Telemetry {
 
     fn with_config(mut config: ClientConfig) -> Self {
         let service = config.service_name.clone();
-        let release = config
-            .release
-            .clone()
-            .unwrap_or_else(|| SERVICE_VERSION.to_string());
         let environment = safe_environment(config.environment.as_deref());
         config.environment = Some(environment.clone());
         let (tx, mut rx) = mpsc::channel(QUEUE_CAPACITY);
@@ -149,7 +144,6 @@ impl Telemetry {
             inner: Some(Arc::new(Inner {
                 tx,
                 service,
-                release,
                 environment,
             })),
         }
@@ -187,7 +181,7 @@ impl Telemetry {
         match &self.inner {
             Some(inner) => json!({
                 "service.name": inner.service.as_str(),
-                "service.version": inner.release.as_str(),
+                "service.version": SERVICE_VERSION,
                 "deployment.environment": inner.environment.as_str(),
             }),
             None => Value::Null,
@@ -215,6 +209,7 @@ impl Operation {
                 let mut context =
                     json!({"operation": span.span_name, "traceparent": span.traceparent()});
                 for key in [
+                    "service.version",
                     "http.method",
                     "http.route",
                     "http.status_code",
@@ -481,7 +476,18 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         collector_task.abort();
-        let collected = serde_json::to_string(&*events.lock().unwrap()).unwrap();
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        for payload in events.iter() {
+            if let Some(span) = payload.pointer("/events/0/data") {
+                assert_eq!(span["release"], "fixture-release");
+                assert_eq!(span["service.version"], SERVICE_VERSION);
+            } else {
+                assert_eq!(payload["release"], "fixture-release");
+                assert_eq!(payload["context"]["service.version"], SERVICE_VERSION);
+            }
+        }
+        let collected = serde_json::to_string(&*events).unwrap();
         assert!(collected.contains("http.route"));
         assert!(collected.contains("/route"));
         assert!(!collected.contains("private.example"));
