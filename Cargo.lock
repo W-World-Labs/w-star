@@ -2653,7 +2653,6 @@ dependencies = [
  "async-trait",
  "axum",
  "bytes",
- "dashmap",
  "futures-util",
  "kcp-tokio",
  "quinn",
