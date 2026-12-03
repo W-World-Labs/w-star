@@ -1,7 +1,7 @@
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use dashmap::DashMap;
 use star_proto::message::{ClientMetadata, LoadMetrics, TunnelProtocol};
 use star_tunnel::Multiplexer;
 
@@ -30,26 +30,46 @@ pub struct TunnelEntry {
 }
 
 pub struct AgentRegistry {
-    tunnels: DashMap<String, TunnelEntry>,
-    subdomain_index: DashMap<String, String>,
-    suspended_subdomains: DashMap<String, ()>,
-    port_index: DashMap<u16, String>,
+    routes: RwLock<Routes>,
     port_range_start: u16,
     port_range_end: u16,
-    next_port: std::sync::atomic::AtomicU16,
     domain: String,
+}
+
+// A route and its tunnel entry change together, including during a reconnect.
+struct Routes {
+    tunnels: HashMap<String, TunnelEntry>,
+    subdomain_index: HashMap<String, String>,
+    suspended_subdomains: HashSet<String>,
+    port_index: HashMap<u16, String>,
+    next_port: u16,
+}
+
+impl Routes {
+    fn remove(&mut self, tunnel_id: &str) -> Option<TunnelEntry> {
+        let entry = self.tunnels.remove(tunnel_id)?;
+        if let Some(sub) = &entry.info.subdomain {
+            self.subdomain_index.remove(sub);
+        }
+        if let Some(port) = entry.info.assigned_port {
+            self.port_index.remove(&port);
+        }
+        Some(entry)
+    }
 }
 
 impl AgentRegistry {
     pub fn new(domain: String, port_range_start: u16, port_range_end: u16) -> Self {
         Self {
-            tunnels: DashMap::new(),
-            subdomain_index: DashMap::new(),
-            suspended_subdomains: DashMap::new(),
-            port_index: DashMap::new(),
+            routes: RwLock::new(Routes {
+                tunnels: HashMap::new(),
+                subdomain_index: HashMap::new(),
+                suspended_subdomains: HashSet::new(),
+                port_index: HashMap::new(),
+                next_port: port_range_start,
+            }),
             port_range_start,
             port_range_end,
-            next_port: std::sync::atomic::AtomicU16::new(port_range_start),
             domain,
         }
     }
@@ -88,6 +108,7 @@ impl AgentRegistry {
     ) -> Result<TunnelInfo, RegistryError> {
         let tunnel_id = uuid::Uuid::new_v4().to_string()[..8].to_string();
 
+        let mut routes = self.routes.write().unwrap();
         let (public_url, subdomain, assigned_port) = match protocol {
             TunnelProtocol::Http => {
                 // Takeover semantics: a control-verified, token-BOUND subdomain is
@@ -104,16 +125,8 @@ impl AgentRegistry {
                 let sub = match requested_subdomain.filter(|s| !s.is_empty()) {
                     Some(sub) => {
                         let sub = sub.to_ascii_lowercase();
-                        if let Some(old_id) = self
-                            .subdomain_index
-                            .get(&sub)
-                            .map(|e| e.value().clone())
-                            .filter(|old_id| old_id != &tunnel_id)
-                        {
-                            // Evict the prior holder; remove() cleans tunnels +
-                            // subdomain_index + port_index. The insert below then
-                            // reassigns `sub` to the new tunnel.
-                            self.remove(&old_id);
+                        if let Some(old_id) = routes.subdomain_index.get(&sub).cloned() {
+                            routes.remove(&old_id);
                         }
                         sub
                     }
@@ -123,7 +136,7 @@ impl AgentRegistry {
                 (url, Some(sub), None)
             }
             TunnelProtocol::Tcp | TunnelProtocol::Udp => {
-                let port = self.allocate_port()?;
+                let port = self.allocate_port(&mut routes)?;
                 let url = format!("{}://{}:{}", protocol_str(protocol), self.domain, port);
                 (url, None, Some(port))
             }
@@ -145,30 +158,36 @@ impl AgentRegistry {
         };
 
         if let Some(ref sub) = subdomain {
-            self.suspended_subdomains.remove(sub);
-            self.subdomain_index.insert(sub.clone(), tunnel_id.clone());
+            routes.suspended_subdomains.remove(sub);
+            routes
+                .subdomain_index
+                .insert(sub.clone(), tunnel_id.clone());
         }
         if let Some(port) = assigned_port {
-            self.port_index.insert(port, tunnel_id.clone());
+            routes.port_index.insert(port, tunnel_id.clone());
         }
 
         let entry = TunnelEntry {
             info: info.clone(),
             mux,
         };
-        self.tunnels.insert(tunnel_id, entry);
+        routes.tunnels.insert(tunnel_id, entry);
 
         Ok(info)
     }
 
     pub fn lookup_by_subdomain(&self, subdomain: &str) -> Option<Arc<Multiplexer>> {
-        let tunnel_id = self.subdomain_index.get(subdomain)?;
-        let entry = self.tunnels.get(tunnel_id.value())?;
-        Some(entry.mux.clone())
+        let routes = self.routes.read().unwrap();
+        let tunnel_id = routes.subdomain_index.get(subdomain)?;
+        Some(routes.tunnels.get(tunnel_id)?.mux.clone())
     }
 
     pub fn is_suspended_subdomain(&self, subdomain: &str) -> bool {
-        self.suspended_subdomains.contains_key(subdomain)
+        self.routes
+            .read()
+            .unwrap()
+            .suspended_subdomains
+            .contains(subdomain)
     }
 
     /// W-ID subject attributed to the tunnel serving `sub`, if any.
@@ -177,24 +196,24 @@ impl AgentRegistry {
     /// attributed W-ID subject (e.g. the static-token debug path). Used by the
     /// HTTP proxy to attribute each request to a W-ID user.
     pub fn wid_sub_for_subdomain(&self, sub: &str) -> Option<String> {
-        let tunnel_id = self.subdomain_index.get(sub)?;
-        let entry = self.tunnels.get(tunnel_id.value())?;
-        entry.info.wid_sub.clone()
+        let routes = self.routes.read().unwrap();
+        let tunnel_id = routes.subdomain_index.get(sub)?;
+        routes.tunnels.get(tunnel_id)?.info.wid_sub.clone()
     }
 
     pub fn lookup_by_port(&self, port: u16) -> Option<Arc<Multiplexer>> {
-        let tunnel_id = self.port_index.get(&port)?;
-        let entry = self.tunnels.get(tunnel_id.value())?;
-        Some(entry.mux.clone())
+        let routes = self.routes.read().unwrap();
+        let tunnel_id = routes.port_index.get(&port)?;
+        Some(routes.tunnels.get(tunnel_id)?.mux.clone())
     }
 
     pub fn lookup_by_id(&self, tunnel_id: &str) -> Option<Arc<Multiplexer>> {
-        let entry = self.tunnels.get(tunnel_id)?;
-        Some(entry.mux.clone())
+        let routes = self.routes.read().unwrap();
+        Some(routes.tunnels.get(tunnel_id)?.mux.clone())
     }
 
     pub fn update_heartbeat(&self, tunnel_id: &str, metrics: Option<LoadMetrics>) {
-        if let Some(mut entry) = self.tunnels.get_mut(tunnel_id) {
+        if let Some(entry) = self.routes.write().unwrap().tunnels.get_mut(tunnel_id) {
             entry.info.last_heartbeat = Instant::now();
             if metrics.is_some() {
                 entry.info.load_metrics = metrics;
@@ -203,90 +222,82 @@ impl AgentRegistry {
     }
 
     pub fn remove(&self, tunnel_id: &str) {
-        if let Some((_, entry)) = self.tunnels.remove(tunnel_id) {
-            if let Some(ref sub) = entry.info.subdomain {
-                self.subdomain_index.remove(sub);
-            }
-            if let Some(port) = entry.info.assigned_port {
-                self.port_index.remove(&port);
-            }
-        }
+        self.routes.write().unwrap().remove(tunnel_id);
     }
 
     pub fn expire_stale(&self, timeout_secs: u64) -> Vec<String> {
         let now = Instant::now();
         let threshold = std::time::Duration::from_secs(timeout_secs);
-        let mut expired = Vec::new();
-
-        self.tunnels.retain(|tunnel_id, entry| {
-            if now.duration_since(entry.info.last_heartbeat) > threshold {
-                if let Some(ref sub) = entry.info.subdomain {
-                    self.subdomain_index.remove(sub);
-                }
-                if let Some(port) = entry.info.assigned_port {
-                    self.port_index.remove(&port);
-                }
-                expired.push(tunnel_id.clone());
-                false
-            } else {
-                true
-            }
-        });
-
+        let mut routes = self.routes.write().unwrap();
+        let expired: Vec<_> = routes
+            .tunnels
+            .values()
+            .filter(|entry| now.duration_since(entry.info.last_heartbeat) > threshold)
+            .map(|entry| entry.info.tunnel_id.clone())
+            .collect();
+        for id in &expired {
+            routes.remove(id);
+        }
         expired
     }
 
     pub fn list_tunnels(&self) -> Vec<TunnelInfo> {
-        self.tunnels
-            .iter()
+        self.routes
+            .read()
+            .unwrap()
+            .tunnels
+            .values()
             .map(|entry| entry.info.clone())
             .collect()
     }
 
     pub fn tunnel_count(&self) -> usize {
-        self.tunnels.len()
+        self.routes.read().unwrap().tunnels.len()
     }
 
     /// Subdomains of all currently-registered HTTP tunnels (reported to control
     /// in the heartbeat so the Dashboard can show active tunnels).
     pub fn active_subdomains(&self) -> Vec<String> {
-        self.tunnels
-            .iter()
+        self.routes
+            .read()
+            .unwrap()
+            .tunnels
+            .values()
             .filter_map(|entry| entry.info.subdomain.clone())
             .collect()
     }
 
     pub fn active_control_tunnel_ids(&self) -> Vec<i64> {
-        self.tunnels
-            .iter()
+        self.routes
+            .read()
+            .unwrap()
+            .tunnels
+            .values()
             .filter_map(|entry| entry.info.control_tunnel_id)
             .collect()
     }
 
     /// Remove and shut down entries revoked by the control plane. The returned
-    /// multiplexers are shut down by the async heartbeat task after DashMap
-    /// guards have been released.
+    /// multiplexers are shut down by the async heartbeat task after the registry
+    /// lock has been released.
     pub fn revoke_control_tunnel_ids(&self, revoked: &[i64]) -> Vec<Arc<Multiplexer>> {
-        let tunnel_ids: Vec<String> = self
+        let mut routes = self.routes.write().unwrap();
+        let tunnel_ids: Vec<_> = routes
             .tunnels
-            .iter()
+            .values()
             .filter(|entry| {
                 entry
                     .info
                     .control_tunnel_id
                     .is_some_and(|id| revoked.contains(&id))
             })
-            .map(|entry| entry.key().clone())
+            .map(|entry| entry.info.tunnel_id.clone())
             .collect();
         let mut multiplexers = Vec::new();
         for tunnel_id in tunnel_ids {
-            if let Some((_, entry)) = self.tunnels.remove(&tunnel_id) {
-                if let Some(ref sub) = entry.info.subdomain {
-                    self.subdomain_index.remove(sub);
-                    self.suspended_subdomains.insert(sub.clone(), ());
-                }
-                if let Some(port) = entry.info.assigned_port {
-                    self.port_index.remove(&port);
+            if let Some(entry) = routes.remove(&tunnel_id) {
+                if let Some(sub) = entry.info.subdomain {
+                    routes.suspended_subdomains.insert(sub);
                 }
                 multiplexers.push(entry.mux);
             }
@@ -294,14 +305,13 @@ impl AgentRegistry {
         multiplexers
     }
 
-    fn allocate_port(&self) -> Result<u16, RegistryError> {
+    fn allocate_port(&self, routes: &mut Routes) -> Result<u16, RegistryError> {
         let range_size = self.port_range_end - self.port_range_start;
         for _ in 0..range_size {
-            let port = self
-                .next_port
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let port = routes.next_port;
+            routes.next_port = port.wrapping_add(1);
             let port = self.port_range_start + (port % range_size);
-            if !self.port_index.contains_key(&port) {
+            if !routes.port_index.contains_key(&port) {
                 return Ok(port);
             }
         }
@@ -438,7 +448,12 @@ mod tests {
 
         // Routing for "hello" now resolves to B, and B's W-ID subject is attributed.
         assert_eq!(
-            reg.subdomain_index.get("hello").map(|e| e.value().clone()),
+            reg.routes
+                .read()
+                .unwrap()
+                .subdomain_index
+                .get("hello")
+                .cloned(),
             Some(b.tunnel_id.clone())
         );
         assert_eq!(
@@ -460,6 +475,48 @@ mod tests {
             1,
             "takeover is net-zero on tunnel count"
         );
+    }
+
+    #[tokio::test]
+    async fn reconnect_keeps_the_existing_route_available() {
+        let reg = make_registry();
+        let mux = dummy_mux();
+        let reconnect = || {
+            reg.register(
+                mux.clone(),
+                "tok".into(),
+                TunnelProtocol::Http,
+                None,
+                Some("live".into()),
+                None,
+            )
+            .unwrap()
+        };
+        reconnect();
+        let start = std::sync::Barrier::new(2);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                start.wait();
+                let mut missing = 0;
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    if reg.lookup_by_subdomain("live").is_none() {
+                        missing += 1;
+                    }
+                }
+                missing
+            });
+            start.wait();
+            for _ in 0..1000 {
+                reconnect();
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            assert_eq!(
+                reader.join().unwrap(),
+                0,
+                "live route lost during reconnect"
+            );
+        });
     }
 
     #[tokio::test]
