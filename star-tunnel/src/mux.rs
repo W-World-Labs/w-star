@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -572,6 +573,7 @@ pub struct Multiplexer {
     accept_rx: Arc<Mutex<mpsc::Receiver<MuxStream>>>,
     state: Arc<Mutex<MuxState>>,
     shutdown: Arc<Notify>,
+    closed: Arc<AtomicBool>,
     metrics: Arc<LinkMetrics>,
     is_server_side: bool,
 }
@@ -622,6 +624,7 @@ impl Multiplexer {
         }));
 
         let shutdown = Arc::new(Notify::new());
+        let closed = Arc::new(AtomicBool::new(false));
 
         let mux = Self {
             outbound: outbound.clone(),
@@ -629,6 +632,7 @@ impl Multiplexer {
             accept_rx: Arc::new(Mutex::new(accept_rx)),
             state: state.clone(),
             shutdown: shutdown.clone(),
+            closed: closed.clone(),
             metrics: metrics.clone(),
             is_server_side,
         };
@@ -642,6 +646,7 @@ impl Multiplexer {
             accept_tx,
             state,
             shutdown,
+            closed,
             metrics,
         ));
 
@@ -651,6 +656,9 @@ impl Multiplexer {
     /// Open a new outbound stream (locally initiated).
     pub async fn open_stream(&self) -> Result<MuxStream, TunnelError> {
         let mut state = self.state.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(TunnelError::ConnectionClosed);
+        }
         if state.streams.len() >= state.max_streams {
             return Err(TunnelError::StreamLimitExceeded {
                 max: state.max_streams,
@@ -668,7 +676,7 @@ impl Multiplexer {
         };
 
         if stream_id == 0 || state.is_retired(stream_id) || state.streams.contains_key(&stream_id) {
-            self.shutdown.notify_one();
+            self.request_shutdown();
             return Err(TunnelError::ConnectionClosed);
         }
         let (reset_tx, reset_rx) = watch::channel(false);
@@ -815,6 +823,7 @@ impl Multiplexer {
 
     /// Request shutdown of the multiplexer and all streams without waiting for I/O.
     pub fn request_shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
         self.shutdown.notify_one();
     }
 
@@ -866,6 +875,7 @@ async fn run_event_loop<T: Transport>(
     accept_tx: mpsc::Sender<MuxStream>,
     state: Arc<Mutex<MuxState>>,
     shutdown: Arc<Notify>,
+    closed: Arc<AtomicBool>,
     metrics: Arc<LinkMetrics>,
 ) {
     let forward = async {
@@ -936,6 +946,9 @@ async fn run_event_loop<T: Transport>(
         _ = forward => {}
     }
 
+    closed.store(true, Ordering::Release);
+    priority_rx.close();
+    normal_rx.close();
     outbound.datagram_q.close();
 
     // Clean up: collect senders, then signal EOF outside the state lock.
