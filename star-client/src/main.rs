@@ -872,13 +872,14 @@ async fn main() -> anyhow::Result<()> {
             agent_id,
             temp,
         }) => {
+            let region = region.or(cli.region).or_else(|| saved.region.clone());
             let control_url = effective_http_server(control, server.clone(), &saved);
             match select_http_path(server.is_some(), token.is_some(), temp) {
                 // Debug mode: --server + --token bypasses control plane entirely.
                 HttpPath::DirectServer => {
                     let server_url = server.as_ref().expect("DirectServer implies --server");
                     let tok = token.as_ref().expect("DirectServer implies --token");
-                    let server_url = resolve_ws_server(server_url, region.as_deref(), &saved).await;
+                    let server_url = resolve_ws_server(server_url, region.as_deref()).await;
                     tunnel::run_tunnel_with_options(
                         port,
                         star_proto::message::TunnelProtocol::Http,
@@ -1141,7 +1142,7 @@ async fn main() -> anyhow::Result<()> {
             token,
             region,
         }) => {
-            let ctx = DebugCtx::new(server, token, region, None, &saved);
+            let ctx = DebugCtx::new(server, token, region.or(cli.region), None, &saved);
             start_debug_tunnel(
                 port,
                 star_proto::message::TunnelProtocol::Tcp,
@@ -1156,7 +1157,7 @@ async fn main() -> anyhow::Result<()> {
             token,
             region,
         }) => {
-            let ctx = DebugCtx::new(server, token, region, None, &saved);
+            let ctx = DebugCtx::new(server, token, region.or(cli.region), None, &saved);
             start_debug_tunnel(
                 port,
                 star_proto::message::TunnelProtocol::Udp,
@@ -1174,7 +1175,7 @@ async fn main() -> anyhow::Result<()> {
             subdomain,
         }) => {
             let protocol = parse_proto(&proto);
-            let ctx = DebugCtx::new(server, token, region, subdomain, &saved);
+            let ctx = DebugCtx::new(server, token, region.or(cli.region), subdomain, &saved);
             start_debug_tunnel(port, protocol, ctx, output_format).await?;
         }
 
@@ -1380,6 +1381,7 @@ async fn main() -> anyhow::Result<()> {
 struct DebugCtx {
     server: String,
     token: Option<String>,
+    region: Option<String>,
     subdomain: Option<String>,
 }
 
@@ -1395,10 +1397,11 @@ impl DebugCtx {
             .or_else(|| saved.server_url.clone())
             .unwrap_or_else(|| DEFAULT_SERVER.to_string());
         let token = token.or_else(|| saved.authtoken.clone());
-        let _region = region.or_else(|| saved.region.clone());
+        let region = region.or_else(|| saved.region.clone());
         Self {
             server: base_server,
             token,
+            region,
             subdomain,
         }
     }
@@ -1410,7 +1413,7 @@ async fn start_debug_tunnel(
     ctx: DebugCtx,
     output: tunnel::OutputFormat,
 ) -> anyhow::Result<()> {
-    let server = resolve_ws_server(&ctx.server, None, &config::StarConfig::load()).await;
+    let server = resolve_ws_server(&ctx.server, ctx.region.as_deref()).await;
     tunnel::run_tunnel_with_options(
         port,
         protocol,
@@ -1427,17 +1430,13 @@ async fn start_debug_tunnel(
 }
 
 /// Resolve a WS base URL for direct connections, optionally doing region lookup.
-async fn resolve_ws_server(
-    base_server: &str,
-    region: Option<&str>,
-    _saved: &config::StarConfig,
-) -> String {
+async fn resolve_ws_server(base_server: &str, region: Option<&str>) -> String {
     let region = match region {
         Some(r) => r,
         None => return base_server.to_string(),
     };
 
-    let http_url = ws_to_http(base_server);
+    let http_url = ws_to_http(base_server.trim_end_matches('/').trim_end_matches("/ws"));
     let url = format!("{}/v1/regions", http_url.trim_end_matches('/'));
 
     match get_control_json(&url).await {

@@ -167,6 +167,7 @@ Star 的纯 Rust + Tokio + Quinn + KCP + Control/Agent 分层架构**完全具�
 - SDK 与 CLI 共用 Multiplexer 的心跳探测实现，移除 SDK 只发不收的循环；SDK 读取回执、记录 RTT、处理服务器关闭通知，并在连续 3 次探测超时后关闭连接。真实 SDK/TCP 验证固定 5 秒周期、带时间戳及旧版无时间戳回执、过期回执忽略、连续丢失回执约 15 秒断开；CLI 实际失联重连与半关闭回归继续通过。既有客户端、隧道及 SDK 测试和工作区 Clippy 通过。
 - SDK 的 TCP 转发复用 CLI 已验证的双向半关闭实现，迁入 MuxStream；移除 SDK 分别启动且无法回收的读写子任务。SDK 用 JoinSet 持有转发流，连接结束时取消并等待所有流，句柄 close 等待清理完成。真实 SDK 验证请求 EOF 后回复、8 条空闲 TCP 连接关闭、带排队数据的主动关闭与对端断线、UDP 双向数据及端口释放；原实现 8 条本地 TCP 均残留且无法传递 EOF，修复后全部结束。CLI 半关闭与失联重连回归、既有客户端/隧道/SDK 测试和工作区 Clippy 通过。
 - SDK 显式启用与 CLI 相同的 Rustls/WebPKI WebSocket TLS 功能，修复单独构建 SDK 时 wss:// 报 TLS support not compiled in、被工作区功能合并掩盖的问题。仅构建 star-sdk 的真实调用先复现未启用 TLS，修复后本地 TLS 1.3 服务收到握手并由 SDK 以 UnknownIssuer 拒绝不受信任证书；未放宽证书校验，未连接生产服务。SDK 文档测试、工作区 Clippy 与默认/全功能依赖图门禁通过。
+- CLI 修复 DebugCtx 丢弃区域与 HTTP 不使用已保存区域的问题；区域按子命令选项、命令前选项、保存配置的顺序选择，直接服务器带 /ws 时在正确的 /v1/regions 路径查询。两个本地真实 WebSocket Agent 验证 20 个直接 CLI 场景；仅重定向配置路径的源码副本再验证 30 个场景，包括五类命令的已保存区域与覆盖顺序，未修改真实配置。未知区域保留回退，40 项既有客户端测试与工作区 Clippy 通过。
 - 以下阶段勾选记录表示已有实现。当前 CLI 的 P2P 失败仍需手动选择中继；直接 UDP 桥接依赖上层应用加密，完整远控与自动热切尚待后续验证和完善。
 
 - [x] **Plan**: 完成五大技术难点梳理与 `upgrade.md` 四阶段详细架构设计
