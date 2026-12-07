@@ -951,19 +951,21 @@ impl Multiplexer {
 
     /// Probe link health with correlated acknowledgments and bounded sends.
     /// This must be the sole control-message consumer after registration.
-    /// Returns on shutdown, a closed channel, or `max_misses` consecutive timeouts;
+    /// Returns on shutdown, a closed channel, or `max_misses` silent probe intervals;
     /// the caller then closes the multiplexer. The interval must be nonzero.
     pub async fn run_heartbeat_probe_loop(&self, interval: Duration, max_misses: u32) {
         let metrics = self.metrics();
         let mut ticks = tokio::time::interval(interval);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_sent_ms: u64 = 0;
+        let mut silent_intervals: u32 = 0;
         loop {
             ticks.tick().await;
 
             let sent_ms = crate::metrics::now_millis().max(last_sent_ms.saturating_add(1));
             last_sent_ms = sent_ms;
             let sent_at = Instant::now();
+            let received_before = metrics.received_frames();
             let snap = metrics.snapshot();
             metrics.record_probe_sent();
 
@@ -978,6 +980,7 @@ impl Multiplexer {
             };
             match tokio::time::timeout(interval, probe).await {
                 Ok(Ok(true)) => {
+                    silent_intervals = 0;
                     metrics.record_rtt(sent_at.elapsed());
                     let updated = metrics.snapshot();
                     tracing::debug!(
@@ -1000,16 +1003,26 @@ impl Multiplexer {
                 }
                 Err(_) => {
                     let misses = metrics.record_probe_miss();
+                    // Ordered carriers can queue an ACK behind bulk data. Keep
+                    // reporting that missed probe, but receiving frames proves
+                    // the peer is alive even when the ACK misses its deadline.
+                    if metrics.received_frames() != received_before {
+                        silent_intervals = 0;
+                    } else {
+                        silent_intervals = silent_intervals.saturating_add(1);
+                    }
                     tracing::warn!(
                         misses,
+                        silent_intervals,
                         max_misses,
                         transport = metrics.transport_name(),
                         "heartbeat ack timed out"
                     );
-                    if metrics.is_blackholed(max_misses) {
+                    if silent_intervals >= max_misses {
                         tracing::warn!(
                             transport = metrics.transport_name(),
                             misses,
+                            silent_intervals,
                             "link blackhole detected; triggering fast failover"
                         );
                         break;
@@ -1139,6 +1152,7 @@ async fn run_event_loop<T: Transport>(
                 recv_result = transport.recv_next() => {
                     match recv_result {
                         Ok(frame) => {
+                            metrics.record_received_frame();
                             if dispatch_inbound_frame(
                                 frame,
                                 &outbound,

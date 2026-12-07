@@ -84,7 +84,7 @@ For control-plane tunnel commands, an explicit `--transport` takes precedence ov
 
 ## Rust SDK
 
-`StarClient` connects to an agent with a tunnel registration token. Connection and registration each have a 5-second deadline; failed or cancelled creation closes the connection. Active tunnels probe every 5 seconds, process heartbeat acknowledgements and server shutdown requests, and close after three consecutive missed acknowledgements. Call `TunnelHandle::close().await` to close the tunnel and wait for local forwarding tasks to stop. Dropping a successful handle retains the existing explicit-close behavior.
+`StarClient` connects to an agent with a tunnel registration token. Connection and registration each have a 5-second deadline; failed or cancelled creation closes the connection. Active tunnels probe every 5 seconds, process heartbeat acknowledgements and server shutdown requests, and close after three consecutive probe intervals without receiving any frames. An acknowledgement delayed behind bulk traffic still counts as a missed probe, but incoming data keeps the connection alive without creating a successful RTT sample. Call `TunnelHandle::close().await` to close the tunnel and wait for local forwarding tasks to stop. Dropping a successful handle retains the existing explicit-close behavior.
 
 `list_tunnels()` returns `SdkError::UnsupportedOperation`. Listing account tunnels uses `GET /v1/tunnels` on the control plane with W-ID user authentication; this agent client does not hold that URL or user credential.
 

@@ -102,6 +102,7 @@ pub struct LinkMetrics {
     window: Mutex<WindowState>,
     tx_queue_depth: AtomicU32,
     datagram_drops: AtomicU64,
+    received_frames: AtomicU64,
 }
 
 impl LinkMetrics {
@@ -115,6 +116,7 @@ impl LinkMetrics {
             window: Mutex::new(WindowState::new(max_samples)),
             tx_queue_depth: AtomicU32::new(0),
             datagram_drops: AtomicU64::new(0),
+            received_frames: AtomicU64::new(0),
         }
     }
 
@@ -175,6 +177,14 @@ impl LinkMetrics {
 
     pub fn record_datagram_drop(&self) {
         self.datagram_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_received_frame(&self) {
+        self.received_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn received_frames(&self) -> u64 {
+        self.received_frames.load(Ordering::Relaxed)
     }
 
     pub fn set_tx_queue_depth(&self, depth: u32) {
