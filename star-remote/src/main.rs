@@ -27,15 +27,16 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         bitrate_mbps: u64,
     },
-    /// Run a real QUIC (BBR + RFC 9221 Datagram) closed-loop 60fps remote desktop benchmark
+    /// Run synthetic media and recorded HID over real loopback QUIC (no screen capture)
     Bench {
         #[arg(long, default_value_t = 60)]
         fps: u32,
         #[arg(long, default_value_t = 45)]
         frames: u32,
+        /// Synthetic encoder target in Mbps (1..=100)
         #[arg(long, default_value_t = 20)]
         bitrate_mbps: u64,
-        /// Simulated packet loss percentage (0..=15) to verify adaptive FEC & redundant HID
+        /// Deterministic video packet loss percentage (0..=15); HID is not dropped
         #[arg(long, default_value_t = 3)]
         loss_pct: u8,
     },
@@ -115,7 +116,7 @@ async fn main() -> anyhow::Result<()> {
                 fps,
                 total_frames: frames,
                 bitrate_mbps,
-                simulated_loss_pct: loss_pct.min(15),
+                simulated_loss_pct: loss_pct,
                 width: 1920,
                 height: 1080,
             })

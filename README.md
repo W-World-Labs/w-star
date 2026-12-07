@@ -29,3 +29,9 @@ star-remote host --machine-token "$STAR_MACHINE_TOKEN" --local-udp-port 9000
 On the viewer machine, run `star machines connect <machine-id> --join --listen-port 9000` and point the local UDP application at `127.0.0.1:9000`. The dashboard also provides a short-lived `star p2p join` command. Either peer can arrive first; the host and viewer wait for each other's candidates. Multiple active interfaces are advertised so a VPN's default route does not hide the LAN address. Self-hosted installations should pass the same `--control` URL on both ends.
 
 This forwards one UDP service. The direct bridge uses application-provided encryption; full desktop capture, audio and input integration remains a separate prototype. Automatic relay fallback for this CLI flow is not implemented. An inactive bridge closes after 60 seconds; revoking the machine token stops the host at its next heartbeat. Hosts allow at most four simultaneous sessions.
+
+## Synthetic media benchmark
+
+Run `star-remote bench --frames 120 --fps 60 --bitrate-mbps 20 --loss-pct 3` to exercise real loopback QUIC, packet pacing, FEC, frame reassembly and recorded input. Supported bitrate is 1–100 Mbps and simulated video packet loss is 0–15%; frames and FPS must be positive. Loss is deterministic, not a model of burst loss or public-network conditions. The input lane is not subjected to this loss simulation.
+
+The HUD counts frames actually decoded and drains the final buffered frame on a timer. RTT probes run alongside media reception and match acknowledgements by timestamp. The total latency is an estimate: capture and codec are synthetic, one-way network latency is RTT/2, and rendering assumes 4 ms. It does not capture or display a screen, inject OS input, or measure physical motion-to-photon latency.

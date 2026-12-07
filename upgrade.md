@@ -146,6 +146,7 @@ Star 的纯 Rust + Tokio + Quinn + KCP + Control/Agent 分层架构**完全具�
 - 修复机器页和隧道页的 HeroUI v3 表格结构，避免列表渲染崩溃；机器页增加邀请倒计时和过期重建、页面内重命名与解绑确认。浏览器连接本地真实控制面、使用模拟登录身份，验证中文名称限制、创建、复制内容、60 秒到期、重建邀请、名称同步及解绑后清除令牌卡片。
 - 链路丢包统计改为近期探测窗口，排除尚未完成的探测，RTT 最小值跟随窗口刷新并拒绝非法样本；50,000 次成功后出现 3 次丢失可正确反映为最近 64 次中的 4.6875%。Pacing 移除 250ms 等待上限、按原速率结算变速前额度并修复低码率配置的边界崩溃；100kbps 下 64KB 报文实际等待约 5.03 秒。
 - 接收侧可靠流与数据报流共用限额检查，待接收队列满时拒绝新流，控制队列过载时关闭连接，避免阻塞全部转发。80 条新流挤满 64 槽接收队列后，现有流和控制消息仍可继续；另验证流上限、保留流号 0 的拒绝，以及原始心跳 ACK 不再被反射。
+- 远控基准将心跳应答与视频发送分离，按时间戳匹配 RTT 探测，不再等待应答时暂停接收视频；定时排空最后一帧，按实际解码计数。单帧、1Mbps 45 帧、20Mbps 120 帧的无损环回分别完整解码；3%/1Mbps 解码 44/45，15%/20Mbps 解码 119/120，每组均记录 10 条去重输入。丢包按指定百分比累计，报告明确标注合成编解码、RTT/2 网络估算及 4ms 渲染假设，不能作为真实屏幕与操作系统输入延迟的验收。
 - 以下阶段勾选记录表示已有实现。当前 CLI 的 P2P 失败仍需手动选择中继；直接 UDP 桥接依赖上层应用加密，完整远控与自动热切尚待后续验证和完善。
 
 - [x] **Plan**: 完成五大技术难点梳理与 `upgrade.md` 四阶段详细架构设计
@@ -166,7 +167,7 @@ Star 的纯 Rust + Tokio + Quinn + KCP + Control/Agent 分层架构**完全具�
 - [x] **Phase 4B（独立端侧原型 `star-remote`，主仓 `Cargo.toml` 已 `exclude`，零影响主仓 `Cargo.lock` 与 musl 二进制体积门禁）**:
   - `star-remote/src/traits.rs` & `hid.rs`: 定义硬件无关抓屏/编解码/光标 Trait 与 12B 紧凑二进制 HID 编解码（键鼠绝对/相对移动、按键、滚轮、手柄）+ 256 滑窗去重器（配合高丢包双发冗余防重复注入）
   - `star-remote/src/ffmpeg_hw.rs`: 跨平台硬件编码器自动探测（macOS `h264_videotoolbox`/`hevc_videotoolbox`、Windows `nvenc`/`qsv`/`amf`、Linux `nvenc`/`vaapi`）、零 B 帧超低延迟 FFmpeg 参数生成器与 Annex-B H.264 NAL 分帧/IDR 关键帧识别
-  - `star-remote/src/engine.rs` & `main.rs`: 落地 `star-remote probe-hw --show-cmd` 与 `star-remote bench`（真实 Quinn QUIC BBR + RFC 9221 Datagram 60fps 闭环压测与 Motion-to-Photon 分阶段 HUD）；实测 60fps / 3% 丢包下 **45/45 帧零过期解码、XOR FEC 恢复 11 包、10/10 HID 高优去重注入、码率自适应闭环收敛、Motion-to-Photon P50=15.38ms / P99=46.95ms**
+  - `star-remote/src/engine.rs` & `main.rs`: 落地 `star-remote probe-hw --show-cmd` 与 `star-remote bench`。基准使用真实 Quinn QUIC 与合成媒体、记录式 HID；编解码及渲染耗时为模型值。此前报告的 Motion-to-Photon 数字不代表物理端到端测量，当前验收范围与结果见上方日期记录。
 - [x] **Phase 4C（接入 W-ID 登录系统：用户自助管理自己的机器）**:
   - `star-control/src/db.rs` & `web_machines.rs`: 新增持久化 `machines` 表（按 `owner_user_id` 强隔离，防越权 IDOR）与 W-ID 鉴权接口 `GET/POST /v1/machines`、`PATCH/DELETE /v1/machines/{id}`、`POST /v1/machines/{id}/connect`（一键下发 60s 远控唤醒邀请），以及最小权限单机令牌（仅存 SHA-256 哈希，不暴露用户 W-ID 令牌）的 `POST /v1/machines/heartbeat`
   - `star-control/web/src/pages/Machines.tsx`: W-ID 登录后顶部导航新增 `Machines` 面板，支持查看自己名下设备在线状态/硬件编码器/P99 RTT、添加绑定机器（一次性复制 `star-remote host` 启动指令）、重命名、一键远控与解绑立即吊销

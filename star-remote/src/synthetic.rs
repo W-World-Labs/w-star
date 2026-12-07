@@ -55,7 +55,7 @@ impl SyntheticEncoder {
         Self {
             fps: fps.max(1),
             bitrate_bps: bitrate_bps.max(1_000_000),
-            gop_interval: (fps * 2).max(30),
+            gop_interval: fps.saturating_mul(2).max(30),
             next_frame_id: 1,
         }
     }
