@@ -160,7 +160,10 @@ pub async fn handle_http_proxy(
         while let Some(chunk) = body_stream.next().await {
             let chunk = match chunk {
                 Ok(c) => c,
-                Err(_) => break,
+                Err(_) => {
+                    let _ = swriter.shutdown().await;
+                    return (StatusCode::BAD_GATEWAY, "request body truncated").into_response();
+                }
             };
             if buf.len() + chunk.len() > 256 * 1024 * 1024 {
                 let _ = swriter.shutdown().await;
