@@ -285,10 +285,10 @@ fn resolve_within(root: &Path, req_path: &str) -> Result<PathBuf, ()> {
     }
 }
 
-/// Render the server-side HTML directory listing for `dir` (which lives under
-/// `root`). `url_path` is the request path that maps to `dir` (always begins
+/// Render the server-side HTML listing for an already-confined directory.
+/// `url_path` is the request path that maps to `dir` (always begins
 /// and ends with `/`), used to build the breadcrumb and per-entry links.
-fn render_listing(root: &Path, dir: &Path, url_path: &str) -> std::io::Result<String> {
+fn render_listing(dir: &Path, url_path: &str, read_only: bool) -> std::io::Result<String> {
     let mut entries: Vec<(String, bool, u64)> = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let Ok(entry) = entry else { continue };
@@ -355,7 +355,17 @@ fn render_listing(root: &Path, dir: &Path, url_path: &str) -> std::io::Result<St
         }
     }
 
-    let _ = root; // root is implied by `dir`; kept for symmetry/future use.
+    let upload = if read_only {
+        "<p class=\"upload\">Read-only share. Browse and download files.</p>".to_string()
+    } else {
+        format!(
+            "<form class=\"upload\" method=\"post\" action=\"/__upload\" enctype=\"multipart/form-data\">\
+<input type=\"hidden\" name=\"dir\" value=\"{}\">\
+<label>Upload to this folder: <input type=\"file\" name=\"file\" required></label>\
+<button type=\"submit\">upload</button></form>",
+            html_escape(url_path.trim_start_matches('/')),
+        )
+    };
 
     let body = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
@@ -365,17 +375,11 @@ fn render_listing(root: &Path, dir: &Path, url_path: &str) -> std::io::Result<St
 .crumb{{margin-bottom:1rem;color:#555}}ul{{list-style:none;padding:0}}\
 li{{padding:.25rem 0;border-bottom:1px solid #eee}}.size{{color:#999;float:right}}\
 .upload{{margin-top:2rem;padding:1rem;border:1px dashed #bbb}}</style>\
-</head><body>{breadcrumb}<ul>{rows}</ul>\
-<form class=\"upload\" method=\"post\" action=\"/__upload\" enctype=\"multipart/form-data\">\
-<input type=\"hidden\" name=\"dir\" value=\"{dir_value}\">\
-<label>Upload to this folder: <input type=\"file\" name=\"file\" required></label>\
-<button type=\"submit\">upload</button></form>\
+</head><body>{breadcrumb}<ul>{rows}</ul>{upload}\
 </body></html>",
         title = html_escape(url_path),
         breadcrumb = breadcrumb,
         rows = rows,
-        // The hidden dir field carries the path relative to root (no leading /).
-        dir_value = html_escape(url_path.trim_start_matches('/')),
     );
     Ok(body)
 }
@@ -500,7 +504,7 @@ async fn get_handler(State(state): State<Arc<AppState>>, req: Request<Body>) -> 
         if !url_path.ends_with('/') {
             url_path.push('/');
         }
-        match render_listing(&state.root, &target, &url_path) {
+        match render_listing(&target, &url_path, state.read_only) {
             Ok(html) => Html(html).into_response(),
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
@@ -932,7 +936,7 @@ mod tests {
         let root = tmp.path();
         std::fs::write(root.join("hello.txt"), b"hi").unwrap();
         std::fs::create_dir(root.join("sub")).unwrap();
-        let html = render_listing(root, root, "/").unwrap();
+        let html = render_listing(root, "/", false).unwrap();
         assert!(html.contains("hello.txt"), "listing must show the file");
         assert!(html.contains("sub/"), "listing must show the subdir");
         assert!(
