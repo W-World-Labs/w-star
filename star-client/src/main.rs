@@ -1475,12 +1475,9 @@ fn effective_http_server(
     saved: &config::StarConfig,
 ) -> String {
     control
+        .or_else(|| server.map(|s| ws_to_http(&s)))
         .or_else(|| saved.control_url.clone())
-        .or_else(|| {
-            server
-                .or_else(|| saved.server_url.clone())
-                .map(|s| ws_to_http(&s))
-        })
+        .or_else(|| saved.server_url.as_deref().map(ws_to_http))
         .unwrap_or_else(|| DEFAULT_CONTROL_URL.to_string())
 }
 
