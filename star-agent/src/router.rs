@@ -549,7 +549,9 @@ pub async fn serve_tcp_listener(
                             let _ = mux.reset_stream(stream_id).await;
                             return;
                         }
-                        let _ = stream.bridge_tcp(tcp).await;
+                        if stream.bridge_tcp(tcp).await.is_err() {
+                            let _ = mux.reset_stream(stream_id).await;
+                        }
                     }
                 });
             }

@@ -150,23 +150,22 @@ pub async fn run_tunnel_with_options(
                     }
                 };
                 let port = local_port;
+                let mux = mux_accept.clone();
                 streams.spawn(async move {
+                    let stream_id = stream.stream_id();
                     let local_addr = ([127, 0, 0, 1], port).into();
-                    match local_protocol {
+                    let result = match local_protocol {
                         TunnelProtocol::Udp => {
-                            if let Err(error) = star_tunnel::datagram::bridge_udp_stream_to_local(
-                                stream, local_addr,
-                            )
-                            .await
-                            {
-                                tracing::warn!(%error, port, "UDP peer bridge stopped");
-                            }
+                            star_tunnel::datagram::bridge_udp_stream_to_local(stream, local_addr)
+                                .await
                         }
                         TunnelProtocol::Tcp | TunnelProtocol::Http => {
-                            if let Err(error) = stream.bridge_to_tcp(local_addr).await {
-                                tracing::debug!(%error, port, "local TCP bridge stopped");
-                            }
+                            stream.bridge_to_tcp(local_addr).await
                         }
+                    };
+                    if let Err(error) = result {
+                        let _ = mux.reset_stream(stream_id).await;
+                        tracing::debug!(%error, port, "local stream bridge stopped");
                     }
                 });
             }

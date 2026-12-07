@@ -163,7 +163,9 @@ impl StarClient {
                         continue;
                     }
                 };
+                let mux = mux_accept.clone();
                 streams.spawn(async move {
+                    let stream_id = stream.stream_id();
                     let local_addr = ([127, 0, 0, 1], local_port).into();
                     let result = match local_protocol {
                         TunnelProtocol::Udp => {
@@ -175,6 +177,7 @@ impl StarClient {
                         }
                     };
                     if let Err(error) = result {
+                        let _ = mux.reset_stream(stream_id).await;
                         tracing::debug!(%error, local_port, "local stream bridge stopped");
                     }
                 });

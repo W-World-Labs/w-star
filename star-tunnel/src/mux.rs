@@ -273,19 +273,15 @@ impl MuxStream {
 
     /// Bridge this stream to TCP, forwarding EOF independently in each direction.
     /// Both directions stop on error or when this future is cancelled.
+    /// The owner must reset the stream on error, or close the mux on cancellation.
     pub async fn bridge_to_tcp(self, local_addr: SocketAddr) -> Result<(), TunnelError> {
-        let tcp = match tokio::net::TcpStream::connect(local_addr).await {
-            Ok(tcp) => tcp,
-            Err(error) => {
-                let _ = self.shutdown().await;
-                return Err(error.into());
-            }
-        };
+        let tcp = tokio::net::TcpStream::connect(local_addr).await?;
         self.bridge_tcp(tcp).await
     }
 
     /// Bridge an already-connected TCP socket, including independent half-close.
     /// Cancelling this future drops both directions without detached tasks.
+    /// The owner must reset the stream on error, or close the mux on cancellation.
     pub async fn bridge_tcp(self, tcp: tokio::net::TcpStream) -> Result<(), TunnelError> {
         let _ = tcp.set_nodelay(true);
 
