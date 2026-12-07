@@ -18,6 +18,10 @@ A co-located systemd deployment can invoke `star-control self-update` with the s
 
 For a deployment predating the built-in self-update command, run the identical bundled `star-control/self_update.py` through systemd once to bootstrap the first upgrade. Install `deploy/star-update.service` and `deploy/star-update.timer` and enable the timer for subsequent releases.
 
+## Local configuration
+
+New credential and configuration writes use a private temporary file in the destination directory, flush its contents, then atomically replace the previous file. Files are created with mode 0600 on Unix. Configuration updates stop with an error if the existing JSON cannot be read or parsed, preserving the file for repair.
+
 ## Remote UDP hosts
 
 Sign in with `star login`, then register a host using `star machines add "Office PC"` or the dashboard's Machines page. Save the returned machine token on that host. Build its standalone daemon with `cargo build --manifest-path star-remote/Cargo.toml --release --locked`, then run:

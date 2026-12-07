@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,24 +26,29 @@ fn config_path() -> PathBuf {
 
 impl StarConfig {
     pub fn load() -> Self {
+        Self::try_load().unwrap_or_default()
+    }
+
+    /// Missing configuration is normal; an unreadable or malformed file must
+    /// not be treated as empty when updating an existing configuration.
+    pub fn try_load() -> std::io::Result<Self> {
         let path = config_path();
         match std::fs::read_to_string(&path) {
-            Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-            Err(_) => Self::default(),
+            Ok(content) => serde_json::from_str(&content)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
         }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
         let path = config_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let content = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, content)
+        write_private_file(&path, content.as_bytes())
     }
 
     pub fn set_authtoken(token: &str) -> std::io::Result<()> {
-        let mut cfg = Self::load();
+        let mut cfg = Self::try_load()?;
         cfg.authtoken = Some(token.to_string());
         cfg.save()?;
         eprintln!("Authtoken saved to {}", config_path().display());
@@ -50,10 +56,24 @@ impl StarConfig {
     }
 
     pub fn set_server(url: &str) -> std::io::Result<()> {
-        let mut cfg = Self::load();
+        let mut cfg = Self::try_load()?;
         cfg.server_url = Some(url.to_string());
         cfg.save()?;
         eprintln!("Server URL saved to {}", config_path().display());
         Ok(())
     }
+}
+
+/// Write a complete replacement in the same directory, with private permissions
+/// from creation (0600 on Unix). A failed write leaves the previous file intact.
+pub(crate) fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(content)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map(|_| ()).map_err(|error| error.error)
 }

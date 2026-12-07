@@ -11,19 +11,9 @@ pub fn credentials_path() -> PathBuf {
         .join("credentials")
 }
 
-/// Persist `access_token` to `~/.config/star/credentials` with mode 0600.
+/// Atomically persist `access_token` at the platform credentials path (0600 on Unix).
 pub fn save_token(access_token: &str) -> std::io::Result<()> {
-    let path = credentials_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, access_token)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    crate::config::write_private_file(&credentials_path(), access_token.as_bytes())
 }
 
 /// Load the persisted W-ID access token, if any.

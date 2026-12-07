@@ -1146,9 +1146,11 @@ async fn main() {
                 }
             }
             ConfigAction::SetRegion { region } => {
-                let mut cfg = saved;
-                cfg.region = Some(region);
-                if let Err(e) = cfg.save() {
+                let result = config::StarConfig::try_load().and_then(|mut cfg| {
+                    cfg.region = Some(region);
+                    cfg.save()
+                });
+                if let Err(e) = result {
                     eprintln!("Failed to save region: {}", e);
                     std::process::exit(1);
                 }
