@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
@@ -336,6 +337,23 @@ enum ConfigAction {
 
 // ─── tunnel request via control plane ──────────────────────────────────────
 
+pub(crate) fn control_http_client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()?)
+}
+
+async fn get_control_json(url: &str) -> anyhow::Result<serde_json::Value> {
+    Ok(control_http_client()?
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+
 #[derive(serde::Serialize)]
 struct TunnelRequest<'a> {
     subdomain: &'a str,
@@ -352,7 +370,7 @@ async fn request_tunnel_token(
     protocol: &str,
     transport: &str,
 ) -> anyhow::Result<(Vec<String>, String, Option<String>)> {
-    let http = reqwest::Client::new();
+    let http = control_http_client()?;
     let url = format!("{}/v1/tunnels", control_url.trim_end_matches('/'));
     let body = TunnelRequest {
         subdomain: subdomain.unwrap_or(""),
@@ -661,7 +679,7 @@ fn parse_temp_tunnel_response(raw: &serde_json::Value) -> anyhow::Result<TempTun
 
 /// POST /v1/tunnels/temp — no auth. Mint a temporary tunnel.
 async fn request_temp_tunnel(control_url: &str) -> anyhow::Result<TempTunnelInfo> {
-    let http = reqwest::Client::new();
+    let http = control_http_client()?;
     let url = format!("{}/v1/tunnels/temp", control_url.trim_end_matches('/'));
     let resp = http
         .post(&url)
@@ -685,7 +703,7 @@ pub(crate) async fn resolve_connect_token(
     control_url: &str,
     token: &str,
 ) -> anyhow::Result<ConnectInfo> {
-    let http = reqwest::Client::new();
+    let http = control_http_client()?;
     let url = format!("{}/v1/connect", control_url.trim_end_matches('/'));
     let resp = http
         .post(&url)
@@ -1202,32 +1220,16 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::Status { control, server }) => {
             let base = effective_http_server(control, server, &saved);
             let url = format!("{}/v1/tunnels", base.trim_end_matches('/'));
-            match reqwest::get(&url).await {
-                Ok(resp) => {
-                    let body: serde_json::Value = resp.json().await.unwrap_or_default();
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&body).unwrap_or_default()
-                    );
-                }
-                Err(e) => eprintln!("Failed to query server: {}", e),
-            }
+            let body = get_control_json(&url).await?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
         }
 
         // ── star regions ────────────────────────────────────────────────
         Some(Commands::Regions { control, server }) => {
             let base = effective_http_server(control, server, &saved);
             let url = format!("{}/v1/regions", base.trim_end_matches('/'));
-            match reqwest::get(&url).await {
-                Ok(resp) => {
-                    let body: serde_json::Value = resp.json().await.unwrap_or_default();
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&body).unwrap_or_default()
-                    );
-                }
-                Err(e) => eprintln!("Failed to query regions: {}", e),
-            }
+            let body = get_control_json(&url).await?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
         }
 
         // ── star probe ──────────────────────────────────────────────────
@@ -1443,11 +1445,9 @@ async fn resolve_ws_server(
     let http_url = ws_to_http(base_server);
     let url = format!("{}/v1/regions", http_url.trim_end_matches('/'));
 
-    match reqwest::get(&url).await {
-        Ok(resp) => {
-            if let Ok(body) = resp.json::<serde_json::Value>().await
-                && let Some(regions) = body["regions"].as_array()
-            {
+    match get_control_json(&url).await {
+        Ok(body) => {
+            if let Some(regions) = body["regions"].as_array() {
                 for r in regions {
                     if r["id"].as_str() == Some(region)
                         && let Some(ws_url) = r["ws_url"].as_str()

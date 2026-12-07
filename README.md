@@ -50,6 +50,8 @@ Tunnel commands accept `--output json` (or `STAR_OUTPUT=json`): `star <port>`, `
 
 An explicit registration rejection exits with status 1 and explains the failure on stderr, including rejection during reconnection. Transient transport failures retain the existing retry behavior. The main tunnel commands reject local target port 0 and unsupported `--proto` values during argument parsing (status 2); P2P's `--listen-port 0` still requests a dynamic listener port.
 
+Control-plane requests for tunnel creation, connect-token resolution, machine management, status and regions use a 5-second connection timeout and a 10-second total timeout, including response bodies. `status` and `regions` exit with status 1 on HTTP failures or invalid JSON. Optional direct-connection region lookup uses the same deadline and retains its fallback to the configured server.
+
 ## Agent probes
 
 `star probe --samples 5` ranks agents using complete HTTP probe responses. Samples include connection setup, server processing and body transfer; a successful sample requires the expected agent ID and a positive acknowledgement. HTTP errors, malformed replies and timeouts count as failed probes. The HTTP tunnel agent selector uses the same checks with two samples per candidate and considers latency, jitter and failures together. Cancelling selection also cancels its outstanding probes.

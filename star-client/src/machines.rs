@@ -1,15 +1,7 @@
 //! W-ID authenticated user machine management CLI (`star machines list|add|rename|remove|connect`).
 
-use std::time::Duration;
-
+use crate::control_http_client;
 use crate::p2p::{P2pBridgeOptions, parse_session_token_16, run_p2p_join};
-
-fn machine_client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build()?)
-}
 
 fn required_string<'a>(body: &'a serde_json::Value, pointer: &str) -> anyhow::Result<&'a str> {
     body.pointer(pointer)
@@ -28,7 +20,7 @@ fn machine_name(name: &str) -> anyhow::Result<&str> {
 }
 
 pub async fn list_machines(control_url: &str, w_id_token: &str) -> anyhow::Result<()> {
-    let http = machine_client()?;
+    let http = control_http_client()?;
     let url = format!("{}/v1/machines", control_url.trim_end_matches('/'));
     let resp = http.get(&url).bearer_auth(w_id_token).send().await?;
     if !resp.status().is_success() {
@@ -71,7 +63,7 @@ pub async fn list_machines(control_url: &str, w_id_token: &str) -> anyhow::Resul
 
 pub async fn add_machine(control_url: &str, w_id_token: &str, name: &str) -> anyhow::Result<()> {
     let name = machine_name(name)?;
-    let http = machine_client()?;
+    let http = control_http_client()?;
     let url = format!("{}/v1/machines", control_url.trim_end_matches('/'));
     let resp = http
         .post(&url)
@@ -113,7 +105,7 @@ pub async fn rename_machine(
     new_name: &str,
 ) -> anyhow::Result<()> {
     let new_name = machine_name(new_name)?;
-    let http = machine_client()?;
+    let http = control_http_client()?;
     let url = format!(
         "{}/v1/machines/{machine_id}",
         control_url.trim_end_matches('/')
@@ -146,7 +138,7 @@ pub async fn remove_machine(
     w_id_token: &str,
     machine_id: &str,
 ) -> anyhow::Result<()> {
-    let http = machine_client()?;
+    let http = control_http_client()?;
     let url = format!(
         "{}/v1/machines/{machine_id}",
         control_url.trim_end_matches('/')
@@ -176,7 +168,7 @@ pub async fn connect_machine(
     auto_join: bool,
     opts: P2pBridgeOptions,
 ) -> anyhow::Result<()> {
-    let http = machine_client()?;
+    let http = control_http_client()?;
     let url = format!(
         "{}/v1/machines/{machine_id}/connect",
         control_url.trim_end_matches('/')
