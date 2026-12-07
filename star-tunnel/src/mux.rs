@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, Notify, mpsc};
 
 use bytes::Bytes;
-use star_proto::{ControlMessage, FRAME_HEADER_LEN, Frame, FrameType};
+use star_proto::{ControlMessage, FRAME_HEADER_LEN, Frame, FrameFlags, FrameType};
 
 use crate::error::TunnelError;
 use crate::metrics::LinkMetrics;
@@ -405,6 +405,7 @@ impl MuxStreamWriter {
     }
 }
 
+#[derive(Clone)]
 struct StreamEntry {
     data_tx: mpsc::Sender<Bytes>,
     dgram_q: Arc<DatagramQueue<Bytes>>,
@@ -709,6 +710,40 @@ async fn run_event_loop<T: Transport>(
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), transport.close()).await;
 }
 
+/// Admit new inbound streams without letting a full accept queue block control traffic.
+async fn inbound_stream_entry(
+    stream_id: u32,
+    outbound: &OutboundRouter,
+    accept_tx: &mpsc::Sender<MuxStream>,
+    state: &Mutex<MuxState>,
+) -> Option<StreamEntry> {
+    let mut state = state.lock().await;
+    if let Some(entry) = state.streams.get(&stream_id) {
+        return Some(entry.clone());
+    }
+    if state.streams.len() >= state.max_streams {
+        return None;
+    }
+
+    let (data_tx, data_rx) = mpsc::channel(STREAM_BUFFER_SIZE);
+    let dgram_q = DatagramQueue::new(DATAGRAM_QUEUE_SIZE);
+    let entry = StreamEntry {
+        data_tx,
+        dgram_q: dgram_q.clone(),
+    };
+    let stream = MuxStream {
+        stream_id,
+        rx: data_rx,
+        dgram_rx: dgram_q,
+        outbound: outbound.clone(),
+        partial: Bytes::new(),
+        closed: false,
+    };
+    accept_tx.try_send(stream).ok()?;
+    state.streams.insert(stream_id, entry.clone());
+    Some(entry)
+}
+
 async fn dispatch_inbound_frame(
     frame: Frame,
     outbound: &OutboundRouter,
@@ -718,114 +753,38 @@ async fn dispatch_inbound_frame(
     metrics: &Arc<LinkMetrics>,
 ) -> Result<(), TunnelError> {
     match frame.header.frame_type {
-        FrameType::Data => {
+        FrameType::Data | FrameType::Datagram => {
             let stream_id = frame.header.stream_id;
-            // Backpressure fix (stage0 缺陷2): clone the per-stream Sender while
-            // holding the global MuxState lock, then DROP the guard before any
-            // `.await` on `send`. NEVER hold `state` across an await here.
-            let maybe_tx = {
-                let state_guard = state.lock().await;
-                state_guard
-                    .streams
-                    .get(&stream_id)
-                    .map(|entry| entry.data_tx.clone())
-            };
-
-            match maybe_tx {
-                Some(tx) => {
-                    if let Err(error) = tx.try_send(frame.payload) {
-                        let reason = match error {
-                            mpsc::error::TrySendError::Full(_) => "data_tx full",
-                            mpsc::error::TrySendError::Closed(_) => "data_tx closed",
-                        };
-                        tracing::warn!(stream_id, reason, "resetting stream");
-                        let removed = {
-                            let mut state_guard = state.lock().await;
-                            state_guard.streams.remove(&stream_id)
-                        };
-                        if let Some(entry) = removed {
-                            entry.dgram_q.close();
-                        }
-                        let _ = outbound.priority_tx.try_send(Frame::close(stream_id));
-                    }
-                }
-                None => {
-                    let (data_tx, data_rx) = mpsc::channel(STREAM_BUFFER_SIZE);
-                    let dgram_q = DatagramQueue::new(DATAGRAM_QUEUE_SIZE);
-                    let _ = data_tx.send(frame.payload).await;
-
-                    {
-                        let mut state_guard = state.lock().await;
-                        state_guard.streams.insert(
-                            stream_id,
-                            StreamEntry {
-                                data_tx,
-                                dgram_q: dgram_q.clone(),
-                            },
-                        );
-                    }
-
-                    let stream = MuxStream {
-                        stream_id,
-                        rx: data_rx,
-                        dgram_rx: dgram_q,
-                        outbound: outbound.clone(),
-                        partial: Bytes::new(),
-                        closed: false,
-                    };
-                    let _ = accept_tx.send(stream).await;
-                }
+            if stream_id == 0 {
+                return Err(TunnelError::ConnectionClosed);
             }
-        }
-
-        FrameType::Datagram => {
-            let stream_id = frame.header.stream_id;
-            let maybe_dq = {
-                let state_guard = state.lock().await;
-                state_guard
-                    .streams
-                    .get(&stream_id)
-                    .map(|entry| entry.dgram_q.clone())
+            let Some(entry) = inbound_stream_entry(stream_id, outbound, accept_tx, state).await
+            else {
+                let _ = outbound.priority_tx.try_send(Frame::close(stream_id));
+                return Ok(());
             };
 
-            match maybe_dq {
-                Some(dq) => {
-                    if let Ok(true) = dq.push_drop_oldest(frame.payload) {
-                        metrics.record_datagram_drop();
-                    }
+            if frame.header.frame_type == FrameType::Datagram {
+                if let Ok(true) = entry.dgram_q.push_drop_oldest(frame.payload) {
+                    metrics.record_datagram_drop();
                 }
-                None => {
-                    let (data_tx, data_rx) = mpsc::channel(STREAM_BUFFER_SIZE);
-                    let dgram_q = DatagramQueue::new(DATAGRAM_QUEUE_SIZE);
-                    let _ = dgram_q.push_drop_oldest(frame.payload);
-
-                    {
-                        let mut state_guard = state.lock().await;
-                        state_guard.streams.insert(
-                            stream_id,
-                            StreamEntry {
-                                data_tx,
-                                dgram_q: dgram_q.clone(),
-                            },
-                        );
-                    }
-
-                    let stream = MuxStream {
-                        stream_id,
-                        rx: data_rx,
-                        dgram_rx: dgram_q,
-                        outbound: outbound.clone(),
-                        partial: Bytes::new(),
-                        closed: false,
-                    };
-                    let _ = accept_tx.send(stream).await;
-                }
+            } else if let Err(error) = entry.data_tx.try_send(frame.payload) {
+                let reason = match error {
+                    mpsc::error::TrySendError::Full(_) => "data_tx full",
+                    mpsc::error::TrySendError::Closed(_) => "data_tx closed",
+                };
+                tracing::warn!(stream_id, reason, "resetting stream");
+                state.lock().await.streams.remove(&stream_id);
+                entry.dgram_q.close();
+                let _ = outbound.priority_tx.try_send(Frame::close(stream_id));
             }
         }
 
         FrameType::Control => match ControlMessage::decode(&frame.payload) {
             Ok(msg) => {
-                let _ = control_tx.send(msg).await;
+                control_tx
+                    .try_send(msg)
+                    .map_err(|_| TunnelError::ConnectionClosed)?;
             }
             Err(_) => {
                 // Ignore malformed control messages
@@ -833,7 +792,11 @@ async fn dispatch_inbound_frame(
         },
 
         FrameType::Heartbeat => {
-            let _ = outbound.priority_tx.try_send(Frame::heartbeat());
+            if !frame.header.flags.contains(FrameFlags::ACK) {
+                let mut ack = Frame::heartbeat();
+                ack.header.flags = FrameFlags::ACK;
+                let _ = outbound.priority_tx.try_send(ack);
+            }
         }
 
         FrameType::Close => {
