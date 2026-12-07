@@ -92,15 +92,19 @@ pub async fn handle_http_proxy(
         }
     };
 
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let headers = req.headers().clone();
+
+    let Some(mut head) = build_forward_request_head(&method, &uri, &headers) else {
+        return (StatusCode::BAD_REQUEST, "invalid connection header").into_response();
+    };
+
     // Open a stream to the client
     let stream = match mux.open_stream().await {
         Ok(s) => s,
         Err(_) => return (StatusCode::BAD_GATEWAY, "failed to open tunnel stream").into_response(),
     };
-
-    let method = req.method().clone();
-    let uri = req.uri().clone();
-    let headers = req.headers().clone();
 
     // Split the tunnel stream: write the request via `swriter`, read the
     // response via `sreader`. Both move into the streaming-body task at the end.
@@ -110,7 +114,6 @@ pub async fn handle_http_proxy(
     // The head forces `Connection: close` (so the upstream closes after
     // responding — the EOF our response reader frames on) and drops inbound
     // connection-management / framing headers; content-length is set below.
-    let head = build_forward_request_head(&method, &uri, &headers);
     let inbound_len = headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -122,11 +125,8 @@ pub async fn handle_http_proxy(
     if let Some(len) = inbound_len {
         // Stream path: forward the inbound content-length, then pipe body
         // frames straight through — uploads of any size, no agent buffering.
-        let head = format!("{head}content-length: {len}\r\n\r\n");
-        if write_tunnel_chunked(&swriter, head.as_bytes())
-            .await
-            .is_err()
-        {
+        head.extend_from_slice(format!("content-length: {len}\r\n\r\n").as_bytes());
+        if write_tunnel_chunked(&swriter, &head).await.is_err() {
             let _ = swriter.shutdown().await;
             return (StatusCode::BAD_GATEWAY, "failed to write to tunnel").into_response();
         }
@@ -172,10 +172,8 @@ pub async fn handle_http_proxy(
             buf.extend_from_slice(&chunk);
         }
         req_bytes = buf.len() as u64;
-        let head = format!("{head}content-length: {}\r\n\r\n", buf.len());
-        if write_tunnel_chunked(&swriter, head.as_bytes())
-            .await
-            .is_err()
+        head.extend_from_slice(format!("content-length: {}\r\n\r\n", buf.len()).as_bytes());
+        if write_tunnel_chunked(&swriter, &head).await.is_err()
             || write_tunnel_chunked(&swriter, &buf).await.is_err()
         {
             let _ = swriter.shutdown().await;
@@ -375,34 +373,21 @@ pub async fn handle_http_proxy(
         .unwrap_or_else(|_| (StatusCode::BAD_GATEWAY, "bad upstream response").into_response())
 }
 
-/// Build the HEAD (request line + headers, NO body, NO content-length) of the
-/// raw HTTP/1.1 request forwarded through the tunnel.
-///
-/// Forces `Connection: close` (and strips inbound connection-management /
-/// framing headers) so the upstream origin closes the socket after responding —
-/// the EOF the agent's response reader frames on. A keep-alive upstream
-/// (HTTP/1.1 default — axum, nginx, most app servers, and `star serve`'s
-/// embedded file server) would otherwise never signal end-of-response and the
-/// request would hang. The caller appends `content-length: N\r\n\r\n` (it owns
-/// the body framing decision: stream the inbound length, or buffer to learn it).
-fn build_forward_request_head(method: &Method, uri: &Uri, headers: &HeaderMap) -> String {
-    let mut raw = format!("{} {} HTTP/1.1\r\n", method, uri);
-    for (name, value) in headers.iter() {
-        let n = name.as_str();
-        if n.eq_ignore_ascii_case("connection")
-            || n.eq_ignore_ascii_case("keep-alive")
-            || n.eq_ignore_ascii_case("proxy-connection")
-            || n.eq_ignore_ascii_case("content-length")
-            || n.eq_ignore_ascii_case("transfer-encoding")
-        {
-            continue;
-        }
-        if let Ok(v) = value.to_str() {
-            raw.push_str(&format!("{}: {}\r\n", name, v));
-        }
+/// Build a raw HTTP/1.1 request head while preserving opaque field values.
+/// The caller adds the body length after stripping hop-specific/original framing
+/// headers. Request connection closure to release the local origin promptly.
+fn build_forward_request_head(method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<Vec<u8>> {
+    let mut headers = headers.clone();
+    strip_forwarding_headers(&mut headers)?;
+    let mut raw = format!("{} {} HTTP/1.1\r\n", method, uri).into_bytes();
+    for (name, value) in &headers {
+        raw.extend_from_slice(name.as_str().as_bytes());
+        raw.extend_from_slice(b": ");
+        raw.extend_from_slice(value.as_bytes());
+        raw.extend_from_slice(b"\r\n");
     }
-    raw.push_str("connection: close\r\n");
-    raw
+    raw.extend_from_slice(b"connection: close\r\n");
+    Some(raw)
 }
 
 /// Find the `\r\n\r\n` header terminator, returning the index of its first byte.
@@ -460,12 +445,27 @@ fn parse_response_head(head: &[u8]) -> Option<(StatusCode, HeaderMap, ResponseFr
     if is_chunked && content_length.is_some() {
         return None;
     }
+    strip_forwarding_headers(&mut headers)?;
+    let framing = if is_chunked {
+        ResponseFraming::Chunked
+    } else if let Some(length) = content_length {
+        ResponseFraming::Length(length)
+    } else {
+        ResponseFraming::UntilClose
+    };
+    Some((status, headers, framing))
+}
+
+/// Strip connection-specific fields and the body framing that this proxy rebuilds.
+fn strip_forwarding_headers(headers: &mut HeaderMap) -> Option<()> {
     // Connection may name additional fields which apply to this hop only.
     let connection_fields: Vec<_> = headers
         .get_all(axum::http::header::CONNECTION)
         .iter()
         .flat_map(|value| value.as_bytes().split(|&b| b == b','))
-        .map(|field| axum::http::HeaderName::from_bytes(field.trim_ascii()).ok())
+        .map(|field| field.trim_ascii())
+        .filter(|field| !field.is_empty())
+        .map(|field| axum::http::HeaderName::from_bytes(field).ok())
         .collect::<Option<_>>()?;
     for field in connection_fields {
         headers.remove(field);
@@ -476,20 +476,15 @@ fn parse_response_head(head: &[u8]) -> Option<(StatusCode, HeaderMap, ResponseFr
         "connection",
         "keep-alive",
         "proxy-connection",
+        "proxy-authorization",
+        "proxy-authenticate",
         "te",
         "trailer",
         "upgrade",
     ] {
         headers.remove(name);
     }
-    let framing = if is_chunked {
-        ResponseFraming::Chunked
-    } else if let Some(length) = content_length {
-        ResponseFraming::Length(length)
-    } else {
-        ResponseFraming::UntilClose
-    };
-    Some((status, headers, framing))
+    Some(())
 }
 
 /// Serve a bound public TCP port for one tunnel. Peer tasks share its lifetime.
@@ -704,7 +699,10 @@ mod tests {
         headers.insert("host", "files.a.example.com".parse().unwrap());
         headers.insert("content-length", "999".parse().unwrap()); // stale, must be dropped
         let uri: Uri = "/dir/file.txt?q=1".parse().unwrap();
-        let head = build_forward_request_head(&Method::GET, &uri, &headers).to_lowercase();
+        let head =
+            String::from_utf8(build_forward_request_head(&Method::GET, &uri, &headers).unwrap())
+                .unwrap()
+                .to_lowercase();
 
         assert!(
             head.starts_with("get /dir/file.txt?q=1 http/1.1\r\n"),
