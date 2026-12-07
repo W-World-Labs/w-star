@@ -591,7 +591,7 @@ fn build_router(cfg: &ServeConfig) -> Router {
 /// Bind the embedded file server on an ephemeral `127.0.0.1` port, serve it in a
 /// background task, then tunnel that port out via the SAME connect-token path
 /// `star http` uses ([`crate::connect_tunnel`] → `POST {control}/v1/connect` →
-/// `run_tunnel`). DRY: there is one connect implementation, shared by `http`
+/// `run_tunnel_with_options`). DRY: there is one connect implementation, shared by `http`
 /// and `serve`.
 ///
 /// `cfg.dir` is expected to already be canonical (the caller canonicalizes it);
@@ -602,6 +602,7 @@ pub async fn serve_and_tunnel(
     token: &str,
     control: &str,
     transport: &str,
+    output: crate::tunnel::OutputFormat,
 ) -> anyhow::Result<()> {
     let app = build_router(&cfg);
 
@@ -634,7 +635,7 @@ pub async fn serve_and_tunnel(
 
     // Tunnel the ephemeral port via the shared connect path. The banner is
     // printed once the connect token resolves, just before the tunnel loop.
-    let tunnel = crate::connect_tunnel(control, token, port, transport, move |info| {
+    let tunnel = crate::connect_tunnel(control, token, port, transport, output, move |info| {
         let public = info
             .public_url
             .clone()

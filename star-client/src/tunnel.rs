@@ -20,7 +20,7 @@ pub enum OutputFormat {
     Json,
 }
 
-/// Optional metadata included in the initial `ready` JSON event (e.g. for `--temp` / `star quick`).
+/// Optional metadata included in each `ready` JSON event (e.g. for `--temp` / `star quick`).
 #[derive(Clone, Debug, Default)]
 pub struct TunnelBannerMeta {
     pub output: OutputFormat,
@@ -36,44 +36,6 @@ pub struct RefreshTarget {
     pub control_url: String,
     pub auth_token: String,
     pub transport: String,
-}
-
-pub async fn run_tunnel(
-    local_port: u16,
-    protocol: TunnelProtocol,
-    server_url: &str,
-    token: Option<&str>,
-    subdomain: Option<&str>,
-) {
-    run_tunnel_with_candidates(
-        local_port,
-        protocol,
-        &[server_url.to_string()],
-        token,
-        subdomain,
-        None,
-    )
-    .await;
-}
-
-pub async fn run_tunnel_with_candidates(
-    local_port: u16,
-    protocol: TunnelProtocol,
-    initial_endpoints: &[String],
-    token: Option<&str>,
-    subdomain: Option<&str>,
-    refresh: Option<RefreshTarget>,
-) {
-    run_tunnel_with_options(
-        local_port,
-        protocol,
-        initial_endpoints,
-        token,
-        subdomain,
-        refresh,
-        TunnelBannerMeta::default(),
-    )
-    .await;
 }
 
 pub async fn run_tunnel_with_options(

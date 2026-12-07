@@ -62,7 +62,7 @@ struct Cli {
     )]
     transport: String,
 
-    /// Output format: `text` for human banners, `json` for single-line machine/agent output on stdout.
+    /// Tunnel readiness: `text` banners or one `json` event per connection on stdout.
     #[arg(
         long,
         env = "STAR_OUTPUT",
@@ -713,6 +713,7 @@ pub(crate) async fn connect_tunnel(
     token: &str,
     port: u16,
     transport: &str,
+    output: tunnel::OutputFormat,
     on_connected: impl FnOnce(&ConnectInfo),
 ) -> anyhow::Result<()> {
     let info = resolve_connect_token(control, token).await?;
@@ -724,7 +725,7 @@ pub(crate) async fn connect_tunnel(
         transport,
     )?;
     on_connected(&info);
-    tunnel::run_tunnel_with_candidates(
+    tunnel::run_tunnel_with_options(
         port,
         star_proto::message::TunnelProtocol::Http,
         &endpoints,
@@ -735,6 +736,10 @@ pub(crate) async fn connect_tunnel(
             auth_token: token.to_string(),
             transport: transport.to_string(),
         }),
+        tunnel::TunnelBannerMeta {
+            output,
+            ..Default::default()
+        },
     )
     .await;
     Ok(())
@@ -792,6 +797,7 @@ async fn main() {
     star_tunnel::install_rustls_crypto_provider();
 
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(EnvFilter::from_default_env().add_directive("star=info".parse().unwrap()))
         .with_target(false)
         .with_level(false)
@@ -810,7 +816,13 @@ async fn main() {
     // Bare `star <port>` shortcut → tcp tunnel (debug mode)
     if let Some(port) = cli.port {
         let ctx = DebugCtx::new(cli.server, cli.token, cli.region, cli.subdomain, &saved);
-        start_debug_tunnel(port, star_proto::message::TunnelProtocol::Tcp, ctx).await;
+        start_debug_tunnel(
+            port,
+            star_proto::message::TunnelProtocol::Tcp,
+            ctx,
+            output_format,
+        )
+        .await;
         return;
     }
 
@@ -845,12 +857,17 @@ async fn main() {
                     let server_url = server.as_ref().expect("DirectServer implies --server");
                     let tok = token.as_ref().expect("DirectServer implies --token");
                     let server_url = resolve_ws_server(server_url, region.as_deref(), &saved).await;
-                    tunnel::run_tunnel(
+                    tunnel::run_tunnel_with_options(
                         port,
                         star_proto::message::TunnelProtocol::Http,
-                        &server_url,
+                        &[server_url],
                         Some(tok.as_str()),
                         subdomain.as_deref(),
+                        None,
+                        tunnel::TunnelBannerMeta {
+                            output: output_format,
+                            ..Default::default()
+                        },
                     )
                     .await;
                     return;
@@ -861,7 +878,8 @@ async fn main() {
                 HttpPath::ConnectToken => {
                     let tok = token.as_ref().expect("ConnectToken implies --token");
                     if let Err(e) =
-                        connect_tunnel(&control_url, tok, port, &transport, |_| {}).await
+                        connect_tunnel(&control_url, tok, port, &transport, output_format, |_| {})
+                            .await
                     {
                         eprintln!("Failed to resolve connect token: {}", e);
                         std::process::exit(1);
@@ -1091,7 +1109,9 @@ async fn main() {
                 password,
                 read_only,
             };
-            if let Err(e) = fileserver::serve_and_tunnel(cfg, &token, &control, &transport).await {
+            if let Err(e) =
+                fileserver::serve_and_tunnel(cfg, &token, &control, &transport, output_format).await
+            {
                 eprintln!("star serve failed: {e}");
                 std::process::exit(1);
             }
@@ -1105,7 +1125,13 @@ async fn main() {
             region,
         }) => {
             let ctx = DebugCtx::new(server, token, region, None, &saved);
-            start_debug_tunnel(port, star_proto::message::TunnelProtocol::Tcp, ctx).await;
+            start_debug_tunnel(
+                port,
+                star_proto::message::TunnelProtocol::Tcp,
+                ctx,
+                output_format,
+            )
+            .await;
         }
         Some(Commands::Udp {
             port,
@@ -1114,7 +1140,13 @@ async fn main() {
             region,
         }) => {
             let ctx = DebugCtx::new(server, token, region, None, &saved);
-            start_debug_tunnel(port, star_proto::message::TunnelProtocol::Udp, ctx).await;
+            start_debug_tunnel(
+                port,
+                star_proto::message::TunnelProtocol::Udp,
+                ctx,
+                output_format,
+            )
+            .await;
         }
         Some(Commands::Tunnel {
             port,
@@ -1126,7 +1158,7 @@ async fn main() {
         }) => {
             let protocol = parse_proto(&proto);
             let ctx = DebugCtx::new(server, token, region, subdomain, &saved);
-            start_debug_tunnel(port, protocol, ctx).await;
+            start_debug_tunnel(port, protocol, ctx, output_format).await;
         }
 
         // ── star authtoken (debug) ──────────────────────────────────────
@@ -1374,14 +1406,20 @@ async fn start_debug_tunnel(
     port: u16,
     protocol: star_proto::message::TunnelProtocol,
     ctx: DebugCtx,
+    output: tunnel::OutputFormat,
 ) {
     let server = resolve_ws_server(&ctx.server, None, &config::StarConfig::load()).await;
-    tunnel::run_tunnel(
+    tunnel::run_tunnel_with_options(
         port,
         protocol,
-        &server,
+        &[server],
         ctx.token.as_deref(),
         ctx.subdomain.as_deref(),
+        None,
+        tunnel::TunnelBannerMeta {
+            output,
+            ..Default::default()
+        },
     )
     .await;
 }

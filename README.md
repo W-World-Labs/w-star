@@ -44,6 +44,10 @@ Each viewer bridge accepts the first local UDP client and keeps replies bound to
 
 Host heartbeats follow a fixed cadence (`--heartbeat-secs`, 2–30 seconds, default 5); requests time out within the cadence or 10 seconds, whichever is shorter. The host reports online only after a successful control-plane acknowledgement. Ctrl+C cancels pending requests and closes all active bridges.
 
+## Tunnel readiness
+
+Tunnel commands accept `--output json` (or `STAR_OUTPUT=json`): `star <port>`, `tcp`, `udp`, `tunnel`, every `http` connection mode, `quick`, and `serve`. Each successful agent registration, including reconnections, emits one JSON `ready` event on stdout with the assigned URL, tunnel ID, protocol, active transport and agent, and local forwarding address. Logs and human-readable diagnostics go to stderr. Temporary tunnels include their claim token and expiry; `serve` reports the actual dynamically assigned local port. A ready event confirms agent registration, not the health of the local application.
+
 ## Agent probes
 
 `star probe --samples 5` ranks agents using complete HTTP probe responses. Samples include connection setup, server processing and body transfer; a successful sample requires the expected agent ID and a positive acknowledgement. HTTP errors, malformed replies and timeouts count as failed probes. The HTTP tunnel agent selector uses the same checks with two samples per candidate and considers latency, jitter and failures together. Cancelling selection also cancels its outstanding probes.
