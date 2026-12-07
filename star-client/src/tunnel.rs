@@ -46,7 +46,8 @@ pub async fn run_tunnel_with_options(
     subdomain: Option<&str>,
     refresh: Option<RefreshTarget>,
     meta: TunnelBannerMeta,
-) {
+) -> anyhow::Result<()> {
+    anyhow::ensure!(local_port != 0, "local target port must be nonzero");
     let base_delay = Duration::from_millis(500);
     let max_delay = Duration::from_secs(15);
     let heartbeat_interval = configured_heartbeat_interval();
@@ -111,9 +112,8 @@ pub async fn run_tunnel_with_options(
                 );
             }
             Ok(Ok(ControlMessage::Error { code, message })) => {
-                eprintln!("Server rejected: [{}] {}", code, message);
                 mux.shutdown().await;
-                return;
+                anyhow::bail!("server rejected tunnel: [{code}] {message}");
             }
             _ => {
                 eprintln!("Unexpected or timed-out response from server");

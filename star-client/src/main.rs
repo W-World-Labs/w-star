@@ -32,7 +32,7 @@ struct Cli {
     command: Option<Commands>,
 
     /// Shortcut: `star <port>` is equivalent to `star tcp <port>`
-    #[arg(global = false)]
+    #[arg(global = false, value_parser = clap::value_parser!(u16).range(1..))]
     port: Option<u16>,
 
     /// Star server URL (debug: direct WS, bypasses control-plane)
@@ -88,6 +88,7 @@ enum Commands {
     /// Expose a local HTTP service via the control plane
     Http {
         /// Local port to expose
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
         /// Control-plane base URL (e.g. https://star.example.com)
         #[arg(long, env = "STAR_CONTROL_URL")]
@@ -115,6 +116,7 @@ enum Commands {
     /// One-command ephemeral HTTPS tunnel (no login; prefers QUIC -> KCP -> WSS; supports --output json)
     Quick {
         /// Local port to expose
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
         /// Control-plane base URL (defaults to STAR_CONTROL_URL or https://star.myfastools.com)
         #[arg(long, env = "STAR_CONTROL_URL")]
@@ -143,6 +145,7 @@ enum Commands {
     /// Expose a local TCP port
     Tcp {
         /// Local port to expose
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
         #[arg(long, env = "STAR_SERVER_URL")]
         server: Option<String>,
@@ -155,6 +158,7 @@ enum Commands {
     /// Expose a local UDP port
     Udp {
         /// Local port to expose
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
         #[arg(long, env = "STAR_SERVER_URL")]
         server: Option<String>,
@@ -178,8 +182,9 @@ enum Commands {
 
     /// Create a tunnel (advanced: specify --proto manually)
     Tunnel {
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
-        #[arg(long, default_value = "tcp")]
+        #[arg(long, default_value = "tcp", value_parser = ["tcp", "udp", "http"])]
         proto: String,
         #[arg(long, env = "STAR_SERVER_URL")]
         server: Option<String>,
@@ -741,8 +746,7 @@ pub(crate) async fn connect_tunnel(
             ..Default::default()
         },
     )
-    .await;
-    Ok(())
+    .await
 }
 
 pub(crate) fn choose_transport_candidates(
@@ -790,7 +794,7 @@ fn choose_transport_endpoint<'a>(
 // ─── main ──────────────────────────────────────────────────────────────────
 
 #[tokio::main]
-async fn main() {
+async fn main() -> anyhow::Result<()> {
     // Reqwest is built with `rustls-no-provider` so all Star transports share
     // ring without linking a second crypto backend. This must happen before
     // the first HTTPS client is constructed.
@@ -822,8 +826,8 @@ async fn main() {
             ctx,
             output_format,
         )
-        .await;
-        return;
+        .await?;
+        return Ok(());
     }
 
     match cli.command {
@@ -869,8 +873,8 @@ async fn main() {
                             ..Default::default()
                         },
                     )
-                    .await;
-                    return;
+                    .await?;
+                    return Ok(());
                 }
 
                 // Connect-token mode (start.sh): --token + --control, no --server,
@@ -881,10 +885,10 @@ async fn main() {
                         connect_tunnel(&control_url, tok, port, &transport, output_format, |_| {})
                             .await
                     {
-                        eprintln!("Failed to resolve connect token: {}", e);
+                        eprintln!("Failed to connect tunnel: {}", e);
                         std::process::exit(1);
                     }
-                    return;
+                    return Ok(());
                 }
 
                 // Temporary tunnel: POST /v1/tunnels/temp (no W-ID login).
@@ -942,8 +946,8 @@ async fn main() {
                             is_temporary: true,
                         },
                     )
-                    .await;
-                    return;
+                    .await?;
+                    return Ok(());
                 }
 
                 // W-ID-mint mode: fall through to the login + /v1/tunnels path below.
@@ -1001,7 +1005,7 @@ async fn main() {
                     ..Default::default()
                 },
             )
-            .await;
+            .await?;
         }
 
         // ── star quick ──────────────────────────────────────────────────
@@ -1055,7 +1059,7 @@ async fn main() {
                     is_temporary: true,
                 },
             )
-            .await;
+            .await?;
         }
 
         // ── star serve ──────────────────────────────────────────────────
@@ -1131,7 +1135,7 @@ async fn main() {
                 ctx,
                 output_format,
             )
-            .await;
+            .await?;
         }
         Some(Commands::Udp {
             port,
@@ -1146,7 +1150,7 @@ async fn main() {
                 ctx,
                 output_format,
             )
-            .await;
+            .await?;
         }
         Some(Commands::Tunnel {
             port,
@@ -1158,7 +1162,7 @@ async fn main() {
         }) => {
             let protocol = parse_proto(&proto);
             let ctx = DebugCtx::new(server, token, region, subdomain, &saved);
-            start_debug_tunnel(port, protocol, ctx, output_format).await;
+            start_debug_tunnel(port, protocol, ctx, output_format).await?;
         }
 
         // ── star authtoken (debug) ──────────────────────────────────────
@@ -1370,6 +1374,7 @@ async fn main() {
             std::process::exit(1);
         }
     }
+    Ok(())
 }
 
 // ─── helpers ───────────────────────────────────────────────────────────────
@@ -1407,7 +1412,7 @@ async fn start_debug_tunnel(
     protocol: star_proto::message::TunnelProtocol,
     ctx: DebugCtx,
     output: tunnel::OutputFormat,
-) {
+) -> anyhow::Result<()> {
     let server = resolve_ws_server(&ctx.server, None, &config::StarConfig::load()).await;
     tunnel::run_tunnel_with_options(
         port,
@@ -1421,7 +1426,7 @@ async fn start_debug_tunnel(
             ..Default::default()
         },
     )
-    .await;
+    .await
 }
 
 /// Resolve a WS base URL for direct connections, optionally doing region lookup.

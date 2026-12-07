@@ -48,6 +48,8 @@ Host heartbeats follow a fixed cadence (`--heartbeat-secs`, 2–30 seconds, defa
 
 Tunnel commands accept `--output json` (or `STAR_OUTPUT=json`): `star <port>`, `tcp`, `udp`, `tunnel`, every `http` connection mode, `quick`, and `serve`. Each successful agent registration, including reconnections, emits one JSON `ready` event on stdout with the assigned URL, tunnel ID, protocol, active transport and agent, and local forwarding address. Logs and human-readable diagnostics go to stderr. Temporary tunnels include their claim token and expiry; `serve` reports the actual dynamically assigned local port. A ready event confirms agent registration, not the health of the local application.
 
+An explicit registration rejection exits with status 1 and explains the failure on stderr, including rejection during reconnection. Transient transport failures retain the existing retry behavior. The main tunnel commands reject local target port 0 and unsupported `--proto` values during argument parsing (status 2); P2P's `--listen-port 0` still requests a dynamic listener port.
+
 ## Agent probes
 
 `star probe --samples 5` ranks agents using complete HTTP probe responses. Samples include connection setup, server processing and body transfer; a successful sample requires the expected agent ID and a positive acknowledgement. HTTP errors, malformed replies and timeouts count as failed probes. The HTTP tunnel agent selector uses the same checks with two samples per candidate and considers latency, jitter and failures together. Cancelling selection also cancels its outstanding probes.
