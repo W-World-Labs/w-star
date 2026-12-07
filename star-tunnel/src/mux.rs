@@ -117,6 +117,9 @@ impl OutboundRouter {
     }
 
     async fn send_priority(&self, frame: Frame) -> Result<(), TunnelError> {
+        if frame.header.frame_type == FrameType::Data && frame.payload.is_empty() {
+            return Ok(());
+        }
         self.priority_tx
             .send(frame)
             .await
@@ -124,6 +127,9 @@ impl OutboundRouter {
     }
 
     async fn send_normal(&self, frame: Frame) -> Result<(), TunnelError> {
+        if frame.header.frame_type == FrameType::Data && frame.payload.is_empty() {
+            return Ok(());
+        }
         self.normal_tx
             .send(frame)
             .await
@@ -178,7 +184,7 @@ impl MuxStream {
         if *self.reset.borrow() {
             return Err(TunnelError::StreamReset);
         }
-        if self.closed {
+        if self.closed || buf.is_empty() {
             return Ok(0);
         }
 
@@ -345,7 +351,7 @@ impl MuxStreamReader {
         if *self.reset.borrow() {
             return Err(TunnelError::StreamReset);
         }
-        if self.closed {
+        if self.closed || buf.is_empty() {
             return Ok(0);
         }
         if !self.partial.is_empty() {
@@ -998,6 +1004,11 @@ async fn dispatch_inbound_frame(
             let stream_id = frame.header.stream_id;
             if stream_id == 0 {
                 return Err(TunnelError::ConnectionClosed);
+            }
+            // Empty byte-stream writes are no-ops. Only Close carries EOF;
+            // zero-length datagrams remain valid application messages.
+            if frame.header.frame_type == FrameType::Data && frame.payload.is_empty() {
+                return Ok(());
             }
             let Some(entry) = inbound_stream_entry(stream_id, outbound, accept_tx, state).await?
             else {
