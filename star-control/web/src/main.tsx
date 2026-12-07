@@ -7,9 +7,9 @@ import { RadarErrorBoundary } from "./RadarErrorBoundary";
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <RadarErrorBoundary>
-      <main className="dark min-h-screen">
+      <div className="dark min-h-screen">
         <App />
-      </main>
+      </div>
     </RadarErrorBoundary>
   </StrictMode>
 );

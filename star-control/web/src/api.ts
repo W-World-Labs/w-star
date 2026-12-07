@@ -150,6 +150,23 @@ export interface AuditEvent {
   caller_ip: string | null;
 }
 
+export interface CreateTunnelBody {
+  subdomain: string;
+  agent_id: string;
+  protocol: string;
+}
+
+export interface CreateTunnelResponse {
+  subdomain: string;
+  tunnel: Tunnel;
+  authtoken: string;
+  public_url: string;
+  ws_url?: string | null;
+  tcp_url?: string | null;
+  quic_url?: string | null;
+  kcp_url?: string | null;
+}
+
 /** Optional body for POST /v1/tunnels/temp (backend may ignore unknown fields). */
 export interface CreateTempTunnelBody {
   protocol?: string;
@@ -334,6 +351,8 @@ export const api = {
   me: () => getJson<Me>("/v1/auth/me"),
   health: () => getJson<Health>("/v1/health"),
   tunnels: () => getJson<{ tunnels: Tunnel[]; total: number }>("/v1/tunnels"),
+  createTunnel: (body: CreateTunnelBody) =>
+    postJson<CreateTunnelResponse>("/v1/tunnels", body),
   machines: () => getJson<{ machines: Machine[]; total: number }>("/v1/machines"),
   createMachine: (name: string) =>
     postJson<CreateMachineResponse>("/v1/machines", { name }),

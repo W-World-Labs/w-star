@@ -1,16 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
-  Button,
-  Card,
-  Chip,
-  Input,
-  Label,
-  Switch,
-  TextField,
-  Tooltip,
-} from "@heroui/react";
-import {
   api,
   buildStartCommand,
   CLAIM_TOKEN_KEY,
@@ -18,69 +8,26 @@ import {
   formatExpiresAt,
   type TempTunnelResponse,
 } from "../api";
+import PublicShell from "../components/PublicShell";
+import {
+  AlertBanner,
+  CodeSnippet,
+  CopyButton,
+  StatusPill,
+} from "../components/Ui";
+import {
+  IconArrowRight,
+  IconArrowUpRight,
+  IconClock,
+  IconKey,
+  IconRefresh,
+  IconTerminal,
+  IconZap,
+} from "../components/Icons";
 
 const PAGE_TITLE = "Quick temporary tunnel — Star";
 const PAGE_DESC =
   "Start a temporary Star tunnel without an account. Get a public URL and connect token instantly; claim it later after logging in with W-ID.";
-
-function CopyField({
-  label,
-  value,
-  warnOnce,
-  mono = true,
-}: {
-  label: string;
-  value: string;
-  warnOnce?: boolean;
-  mono?: boolean;
-}) {
-  const [copied, setCopied] = useState(false);
-  const handleCopy = () => {
-    if (!value) return;
-    navigator.clipboard.writeText(value).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    });
-  };
-  return (
-    <div className="flex flex-col gap-1">
-      <div className="flex items-center gap-2">
-        <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider">
-          {label}
-        </span>
-        {warnOnce && (
-          <Chip size="sm" variant="soft" color="warning">
-            shown once — save it
-          </Chip>
-        )}
-      </div>
-      <div className="flex items-start gap-2">
-        <pre
-          className={`flex-1 overflow-x-auto rounded-xl bg-[#0d0d1a] border border-white/10 px-3 py-2 text-xs text-green-300 whitespace-pre-wrap break-all ${
-            mono ? "font-mono" : ""
-          } select-all`}
-        >
-          {value || "—"}
-        </pre>
-        <Tooltip>
-          <Button
-            size="sm"
-            variant={copied ? "primary" : "secondary"}
-            onPress={handleCopy}
-            isDisabled={!value}
-            className="shrink-0 min-w-[72px]"
-            aria-label={`Copy ${label}`}
-          >
-            {copied ? "Copied!" : "Copy"}
-          </Button>
-          <Tooltip.Content placement="top">
-            {copied ? "Copied!" : "Copy"}
-          </Tooltip.Content>
-        </Tooltip>
-      </div>
-    </div>
-  );
-}
 
 function pickAuthtoken(r: TempTunnelResponse): string {
   if (typeof r.authtoken === "string" && r.authtoken) return r.authtoken;
@@ -97,19 +44,49 @@ function pickPublicUrl(r: TempTunnelResponse): string {
   return "";
 }
 
+function CredentialRow({
+  label,
+  value,
+  warnOnce,
+}: {
+  label: string;
+  value: string;
+  warnOnce?: boolean;
+}) {
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs font-medium text-zinc-300 flex items-center gap-1.5">
+          <IconKey className="h-3.5 w-3.5 text-zinc-500" />
+          {label}
+        </span>
+        {warnOnce ? (
+          <StatusPill tone="warning">shown once — save it</StatusPill>
+        ) : null}
+      </div>
+      <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#0a0a0e] px-3.5 py-2.5">
+        <code className="flex-1 min-w-0 overflow-x-auto font-mono text-xs text-zinc-200 whitespace-nowrap select-all">
+          {value || "—"}
+        </code>
+        <CopyButton value={value} size="xs" />
+      </div>
+    </div>
+  );
+}
+
 export default function Quick() {
+  const [protocol, setProtocol] = useState<"http" | "tcp" | "udp">("http");
+  const [subdomain, setSubdomain] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<TempTunnelResponse | null>(null);
   const [port, setPort] = useState("3000");
   const [persistent, setPersistent] = useState(false);
-  const [cmdCopied, setCmdCopied] = useState(false);
 
   useEffect(() => {
     document.title = PAGE_TITLE;
     const meta = document.querySelector('meta[name="description"]');
     if (meta) meta.setAttribute("content", PAGE_DESC);
-    // Public, indexable page — clear any noindex set by private views.
     let robots = document.querySelector('meta[name="robots"]');
     if (!robots) {
       robots = document.createElement("meta");
@@ -119,11 +96,16 @@ export default function Quick() {
     robots.setAttribute("content", "index, follow");
   }, []);
 
-  const startTemp = async () => {
+  const startTemp = async (event?: React.FormEvent) => {
+    event?.preventDefault();
     setLoading(true);
     setError(null);
     try {
-      const data = await api.createTempTunnel({ protocol: "http" });
+      const cleanedSub = subdomain.trim().toLowerCase();
+      const data = await api.createTempTunnel({
+        protocol,
+        ...(cleanedSub ? { subdomain: cleanedSub } : {}),
+      });
       setResult(data);
     } catch (e) {
       setResult(null);
@@ -159,198 +141,274 @@ export default function Quick() {
     : "";
 
   return (
-    <div className="min-h-screen flex flex-col items-center px-4 py-12">
-      <Card className="bg-card border border-white/5 w-full max-w-xl">
-        <Card.Content className="p-8 flex flex-col gap-5">
-          <div className="text-center">
-            <div className="text-4xl mb-2" aria-hidden>
-              ⭐
-            </div>
-            <h1 className="text-2xl font-semibold mb-1">Temporary tunnel</h1>
-            <p className="text-gray-400 text-sm">
-              Start a Star tunnel <strong className="text-gray-300">without an account</strong>.
-              It expires after a short TTL. Save the claim token if you want to
-              attach it to your W-ID later.
-            </p>
-          </div>
+    <PublicShell>
+      <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-10 sm:py-14 space-y-8">
+        {/* Heading */}
+        <div className="space-y-3 text-center">
+          <StatusPill tone="accent" dot>
+            No account required
+          </StatusPill>
+          <h1 className="text-3xl sm:text-4xl font-semibold tracking-tight text-zinc-50">
+            Quick temporary tunnel
+          </h1>
+          <p className="text-sm sm:text-base text-zinc-400 max-w-xl mx-auto leading-relaxed">
+            Mint a public URL and connect token immediately. Tunnels expire
+            automatically after a short TTL unless claimed under your W-ID
+            account.
+          </p>
+        </div>
 
-          {!result && (
-            <Button
-              variant="primary"
-              className="w-full bg-accent text-black font-medium"
-              isDisabled={loading}
-              onPress={startTemp}
-            >
-              {loading ? "Starting…" : "Start temporary tunnel"}
-            </Button>
-          )}
-
-          {error && (
-            <div
-              className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-200"
-              role="alert"
-            >
-              {error}
-              <p className="text-xs text-red-300/80 mt-1">
-                If this is a new feature, the control plane may not expose{" "}
-                <code className="font-mono">POST /v1/tunnels/temp</code> yet.
-              </p>
-            </div>
-          )}
-
-          {result && (
-            <div className="flex flex-col gap-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <Chip size="sm" variant="soft" color="warning">
-                  temporary
-                </Chip>
-                {result.expires_at != null && (
-                  <span className="text-xs text-gray-400">
-                    Expires {formatExpiresAt(result.expires_at as number | string)}
+        {/* Main Card */}
+        <div className="star-panel-highlight rounded-2xl p-6 sm:p-8 space-y-6">
+          {!result ? (
+            <form onSubmit={(e) => void startTemp(e)} className="space-y-5">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-2">
+                  <span className="block text-xs font-medium text-zinc-300">
+                    Protocol
                   </span>
-                )}
+                  <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-white/[0.08] bg-[#0a0a0e] p-1">
+                    {(["http", "tcp", "udp"] as const).map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => setProtocol(p)}
+                        className={`rounded-lg py-2 font-mono text-xs uppercase font-medium transition-colors cursor-pointer ${
+                          protocol === p
+                            ? "bg-white/[0.1] text-[#f5c542]"
+                            : "text-zinc-500 hover:text-zinc-200"
+                        }`}
+                      >
+                        {p}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="space-y-2 block">
+                  <span className="block text-xs font-medium text-zinc-300">
+                    Preferred subdomain{" "}
+                    <span className="text-zinc-500 font-normal">(optional)</span>
+                  </span>
+                  <input
+                    type="text"
+                    value={subdomain}
+                    onChange={(e) => setSubdomain(e.target.value)}
+                    placeholder="auto-generated"
+                    className="star-input font-mono text-xs"
+                    disabled={loading}
+                  />
+                </label>
               </div>
 
-              {publicUrl && (
-                <div>
-                  <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider">
-                    Public URL
-                  </span>
-                  <div className="mt-1">
+              {error ? (
+                <AlertBanner kind="error" onDismiss={() => setError(null)}>
+                  <div>{error}</div>
+                  <div className="text-xs opacity-75 mt-1">
+                    Ensure the control plane exposes{" "}
+                    <code className="font-mono">POST /v1/tunnels/temp</code> and
+                    has an online agent.
+                  </div>
+                </AlertBanner>
+              ) : null}
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="star-btn star-btn-primary w-full py-3 px-4 text-sm"
+              >
+                <IconZap className="h-4 w-4" />
+                <span>
+                  {loading ? "Minting temporary tunnel…" : "Start temporary tunnel"}
+                </span>
+              </button>
+
+              <p className="text-center text-xs text-zinc-500">
+                Already have an account?{" "}
+                <Link
+                  to="/login"
+                  className="text-[#f5c542] hover:underline font-medium"
+                >
+                  Log in with W-ID
+                </Link>
+              </p>
+            </form>
+          ) : (
+            <div className="space-y-6">
+              {/* Top status + URL */}
+              <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/[0.05] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusPill tone="warning" dot pulse>
+                      temporary
+                    </StatusPill>
+                    <StatusPill tone="accent" mono>
+                      {protocol}
+                    </StatusPill>
+                  </div>
+                  {result.expires_at != null ? (
+                    <span className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
+                      <IconClock className="h-3.5 w-3.5 text-zinc-500" />
+                      Expires {formatExpiresAt(result.expires_at as number | string)}
+                    </span>
+                  ) : null}
+                </div>
+
+                {publicUrl ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                     <a
-                      className="text-accent break-all text-sm"
                       href={publicUrl}
                       target="_blank"
                       rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 font-mono text-sm sm:text-base font-medium text-[#fcd34d] hover:underline break-all"
                     >
-                      {publicUrl}
+                      <span>{publicUrl}</span>
+                      <IconArrowUpRight className="h-4 w-4 shrink-0" />
                     </a>
+                    <CopyButton value={publicUrl} label="Copy URL" size="xs" />
                   </div>
-                </div>
-              )}
+                ) : null}
+              </div>
 
-              <CopyField label="Authtoken (connect)" value={authtoken} />
-              <CopyField
-                label="Claim token"
-                value={claimToken}
-                warnOnce
-              />
-
-              {/* Connect snippet — same curl | start.sh pattern as Tunnels QuickConnect */}
-              {authtoken && (
-                <div className="rounded-2xl border border-white/10 bg-[#13132a] p-4 flex flex-col gap-3">
-                  <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider">
-                    Connect snippet
-                  </span>
-                  <div className="flex flex-wrap items-center gap-4">
-                    <TextField
-                      className="w-32"
-                      value={port}
-                      onChange={(value) => setPort(value.replace(/\D/g, ""))}
-                    >
-                      <Label>Local port</Label>
-                      <Input
-                        aria-label="Local port"
-                        className="bg-[#1e1e3a] border border-white/10"
-                      />
-                    </TextField>
-                    <div className="flex items-center gap-2">
-                      <Switch
-                        size="sm"
-                        isSelected={persistent}
-                        onChange={setPersistent}
-                        aria-label="Persistent systemd service"
-                      />
-                      <span className="text-sm text-gray-300">
-                        {persistent
-                          ? "systemd service"
-                          : "foreground"}
-                      </span>
+              {/* Connect command */}
+              {authtoken ? (
+                <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4 sm:p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
+                      <IconTerminal className="h-3.5 w-3.5 text-[#f5c542]" />
+                      Connect your local service
+                    </span>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <label className="inline-flex items-center gap-2 text-xs text-zinc-400">
+                        <span>Port</span>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          aria-label="Local port"
+                          value={port}
+                          onChange={(e) =>
+                            setPort(e.target.value.replace(/\D/g, ""))
+                          }
+                          className="star-input w-20 py-1 px-2.5 text-xs font-mono text-center"
+                        />
+                      </label>
+                      <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#0a0a0e] p-0.5 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => setPersistent(false)}
+                          className={`rounded-md px-2.5 py-1 transition-colors cursor-pointer ${
+                            !persistent
+                              ? "bg-white/[0.1] text-zinc-100"
+                              : "text-zinc-500 hover:text-zinc-300"
+                          }`}
+                        >
+                          Foreground
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPersistent(true)}
+                          className={`rounded-md px-2.5 py-1 transition-colors cursor-pointer ${
+                            persistent
+                              ? "bg-white/[0.1] text-zinc-100"
+                              : "text-zinc-500 hover:text-zinc-300"
+                          }`}
+                        >
+                          systemd
+                        </button>
+                      </div>
                     </div>
                   </div>
-                  <div className="flex items-start gap-2">
-                    <pre className="flex-1 overflow-x-auto rounded-xl bg-[#0d0d1a] border border-white/10 px-3 py-2 text-xs text-green-300 whitespace-pre-wrap break-all font-mono select-all">
-                      {cmd}
-                    </pre>
-                    <Tooltip>
-                      <Button
-                        size="sm"
-                        variant={cmdCopied ? "primary" : "secondary"}
-                        className="shrink-0 min-w-[72px]"
-                        onPress={() => {
-                          navigator.clipboard.writeText(cmd).then(() => {
-                            setCmdCopied(true);
-                            setTimeout(() => setCmdCopied(false), 2000);
-                          });
-                        }}
-                      >
-                        {cmdCopied ? "Copied!" : "Copy"}
-                      </Button>
-                      <Tooltip.Content placement="top">
-                        {cmdCopied ? "Copied!" : "Copy command"}
-                      </Tooltip.Content>
-                    </Tooltip>
-                  </div>
-                  <p className="text-xs text-gray-500">
-                    Paste on the machine running your local service. Uses{" "}
-                    <code className="font-mono">{CONTROL_URL}/start.sh</code>.
+
+                  <CodeSnippet command={cmd} />
+
+                  <p className="text-xs text-zinc-500">
+                    Run on the machine hosting your local service. Downloads the
+                    bootstrap script from{" "}
+                    <code className="font-mono text-zinc-400">
+                      {CONTROL_URL}/start.sh
+                    </code>
+                    .
                   </p>
                 </div>
-              )}
+              ) : null}
 
-              <div className="flex flex-col sm:flex-row gap-2">
-                <Button
-                  variant="primary"
-                  className="bg-accent text-black font-medium flex-1"
-                  onPress={goClaimLogin}
-                  isDisabled={!claimToken}
+              {/* Credentials */}
+              <div className="grid gap-4">
+                <CredentialRow label="Authtoken (connect)" value={authtoken} />
+                <CredentialRow
+                  label="Claim token"
+                  value={claimToken}
+                  warnOnce
+                />
+              </div>
+
+              {/* Actions */}
+              <div className="flex flex-col sm:flex-row gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={goClaimLogin}
+                  disabled={!claimToken}
+                  className="star-btn star-btn-primary flex-1 py-2.5 px-4 text-sm"
                 >
-                  Log in to claim
-                </Button>
-                <Button
-                  variant="secondary"
-                  className="flex-1"
-                  onPress={() => {
+                  <span>Log in with W-ID to claim</span>
+                  <IconArrowRight className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     setResult(null);
                     setError(null);
                   }}
+                  className="star-btn star-btn-secondary py-2.5 px-4 text-sm"
                 >
-                  Start another
-                </Button>
+                  <IconRefresh className="h-4 w-4" />
+                  <span>Start another</span>
+                </button>
               </div>
-              <p className="text-xs text-gray-500 text-center">
-                Claiming binds this tunnel to your account so it no longer expires
-                with the temporary TTL (backend policy may still apply limits).
+              <p className="text-xs text-zinc-500 text-center">
+                Claiming binds this tunnel to your W-ID account so it persists
+                beyond the temporary TTL.
               </p>
             </div>
           )}
+        </div>
 
-          <p className="text-center text-xs text-gray-500">
-            Already have an account?{" "}
-            <Link to="/login" className="text-accent hover:underline">
-              Log in
-            </Link>
-          </p>
-        </Card.Content>
-      </Card>
-
-      <section className="mt-10 max-w-xl text-left text-sm text-gray-400 space-y-3">
-        <h2 className="text-base font-medium text-gray-200">
-          How temporary tunnels work
-        </h2>
-        <ul className="list-disc pl-5 space-y-1">
-          <li>No login required to mint a temp tunnel and connect token</li>
-          <li>Public URL is live until the TTL expires or the tunnel is claimed</li>
-          <li>
-            Save the <strong className="text-gray-300">claim token</strong> (shown once)
-            if you plan to keep the tunnel under your account
-          </li>
-          <li>
-            After login, open Tunnels and paste the claim token, or use{" "}
-            <em>Log in to claim</em> which stores it for you
-          </li>
-        </ul>
-      </section>
-    </div>
+        {/* How it works steps */}
+        <section className="grid gap-4 sm:grid-cols-3">
+          {[
+            {
+              step: "01",
+              title: "Mint instantly",
+              body: "No login needed to issue an ephemeral subdomain and connect token.",
+            },
+            {
+              step: "02",
+              title: "Forward local traffic",
+              body: "Paste the one-liner on your machine to connect localhost to the assigned URL.",
+            },
+            {
+              step: "03",
+              title: "Claim anytime",
+              body: "Save the one-time claim token or click Log in to claim to keep it under your W-ID.",
+            },
+          ].map((item) => (
+            <div
+              key={item.step}
+              className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-4 space-y-1.5"
+            >
+              <div className="font-mono text-[11px] font-semibold text-[#f5c542]">
+                STEP {item.step}
+              </div>
+              <div className="text-sm font-medium text-zinc-100">
+                {item.title}
+              </div>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                {item.body}
+              </p>
+            </div>
+          ))}
+        </section>
+      </div>
+    </PublicShell>
   );
 }

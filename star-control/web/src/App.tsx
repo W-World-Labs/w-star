@@ -1,6 +1,7 @@
 import { lazy, Suspense } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import Protected from "./components/Protected";
+import { StarMark } from "./components/Icons";
 
 const Login = lazy(() => import("./pages/Login"));
 const Dashboard = lazy(() => import("./pages/Dashboard"));
@@ -15,8 +16,13 @@ export default function App() {
     <BrowserRouter>
       <Suspense
         fallback={
-          <div className="flex min-h-screen items-center justify-center text-sm text-gray-400">
-            Loading…
+          <div className="star-canvas flex min-h-screen flex-col items-center justify-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-amber-300/25 bg-amber-400/10 text-[#f5c542] animate-pulse">
+              <StarMark className="h-5 w-5" />
+            </div>
+            <span className="font-mono text-xs uppercase tracking-[0.18em] text-zinc-500">
+              Loading
+            </span>
           </div>
         }
       >
