@@ -14,7 +14,8 @@
 //!   re-canonicalized; anything that escapes the root is rejected.
 //! * A server-rendered HTML directory listing (breadcrumb + folders/files with
 //!   sizes + download links + an upload form).
-//! * Inline/download of individual files with a `mime_guess` content-type.
+//! * Streamed file downloads through the WebDAV handler, including byte ranges
+//!   and conditional requests.
 //! * A multipart upload handler (`POST /__upload`).
 //! * A WebDAV fallback (`dav-server`): every method the UI does not own (GET) —
 //!   `PROPFIND`, `PROPPATCH`, `MKCOL`, `MOVE`, `COPY`, `LOCK`, `UNLOCK`,
@@ -322,7 +323,7 @@ async fn read_only_middleware(
 // ─── handlers ────────────────────────────────────────────────────────────────
 
 /// `GET /` and `GET /<path>`: if the resolved path is a directory, render the
-/// HTML listing; if it's a file, serve its bytes with a guessed content-type.
+/// HTML listing; if it's a file, use the existing streaming WebDAV response.
 async fn get_handler(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
     let raw_path = req.uri().path().to_string();
     let decoded = percent_decode(&raw_path);
@@ -356,20 +357,7 @@ async fn get_handler(State(state): State<Arc<AppState>>, req: Request<Body>) -> 
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     } else {
-        match std::fs::read(&target) {
-            Ok(bytes) => {
-                let mime = mime_guess::from_path(&target).first_or_octet_stream();
-                let mut resp = bytes.into_response();
-                resp.headers_mut().insert(
-                    header::CONTENT_TYPE,
-                    header::HeaderValue::from_str(mime.as_ref()).unwrap_or_else(|_| {
-                        header::HeaderValue::from_static("application/octet-stream")
-                    }),
-                );
-                resp
-            }
-            Err(_) => StatusCode::NOT_FOUND.into_response(),
-        }
+        dav_handler(State(state), req).await
     }
 }
 
