@@ -11,14 +11,13 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
-use tokio::io::AsyncReadExt;
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::AppState;
 use crate::audit::{AuditRecord, redact_query, truncate_path};
-use crate::registry::AgentRegistry;
+use star_tunnel::Multiplexer;
 
 /// Max bytes per mux write. The mux frame length field is a `u16`
 /// (`MAX_PAYLOAD_LEN` = 65535) and `MuxStreamWriter::write` emits exactly one
@@ -454,79 +453,33 @@ fn parse_response_head(head: &[u8]) -> (StatusCode, Vec<(String, String)>, bool)
     (status, out, is_chunked)
 }
 
-/// TCP proxy: bridge a TCP connection to a tunnel stream bidirectionally.
-pub async fn bridge_tcp_connection(tcp: TcpStream, registry: Arc<AgentRegistry>, port: u16) {
-    let mux = match registry.lookup_by_port(port) {
-        Some(m) => m,
-        None => return,
-    };
-
-    let stream = match mux.open_stream().await {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-
-    let (mut reader, writer) = stream.split();
-    let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp);
-
-    let tcp_to_tunnel = tokio::spawn(async move {
-        let mut buf = [0u8; 32768];
-        loop {
-            let n = match tcp_read.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            if writer.write(&buf[..n]).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let tunnel_to_tcp = tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        let mut buf = [0u8; 32768];
-        loop {
-            let n = match reader.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            if tcp_write.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let _ = tokio::join!(tcp_to_tunnel, tunnel_to_tcp);
-}
-
-/// Spawn TCP listeners for allocated ports.
-pub async fn spawn_tcp_port_listener(registry: Arc<AgentRegistry>, bind_addr: String, port: u16) {
-    let addr = format!("{}:{}", bind_addr, port);
-    let listener = match tokio::net::TcpListener::bind(&addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!("Failed to bind TCP listener on {}: {}", addr, e);
-            return;
-        }
-    };
-
-    tracing::info!("TCP listener active on {}", addr);
-
-    loop {
-        match listener.accept().await {
-            Ok((tcp, peer)) => {
-                tracing::debug!("TCP connection from {} on port {}", peer, port);
-                let reg = registry.clone();
-                tokio::spawn(async move {
-                    bridge_tcp_connection(tcp, reg, port).await;
+/// Serve a bound public TCP port for one tunnel. Peer tasks share its lifetime.
+pub async fn serve_tcp_listener(
+    listener: tokio::net::TcpListener,
+    mux: Arc<Multiplexer>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) -> std::io::Result<()> {
+    let mut peers = tokio::task::JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            _ = &mut stop => break Ok(()),
+            _ = peers.join_next(), if !peers.is_empty() => {}
+            accepted = listener.accept() => {
+                let (tcp, _) = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => break Err(error),
+                };
+                let mux = mux.clone();
+                peers.spawn(async move {
+                    if let Ok(stream) = mux.open_stream().await {
+                        let _ = stream.bridge_tcp(tcp).await;
+                    }
                 });
             }
-            Err(e) => {
-                tracing::error!("TCP accept error on port {}: {}", port, e);
-                break;
-            }
         }
-    }
+    };
+    peers.shutdown().await;
+    result
 }
 
 const UDP_PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -540,38 +493,27 @@ struct UdpPeerSession {
 
 type UdpPeerSessions = Arc<Mutex<HashMap<SocketAddr, UdpPeerSession>>>;
 
-/// Bind a public UDP port and route every remote peer through an independent
-/// multiplexed stream. A distinct stream is important: the client creates one
-/// connected local UDP socket per public peer, so replies cannot cross between
-/// callers.
-pub async fn spawn_udp_port_listener(registry: Arc<AgentRegistry>, bind_addr: String, port: u16) {
-    let addr = format!("{}:{}", bind_addr, port);
-    let socket = match UdpSocket::bind(&addr).await {
-        Ok(socket) => Arc::new(socket),
-        Err(error) => {
-            tracing::error!(%addr, %error, "failed to bind UDP listener");
-            return;
-        }
-    };
-
-    tracing::info!(%addr, "UDP listener active");
-    if let Err(error) = serve_udp_socket(socket, registry, port).await {
-        tracing::error!(%addr, %error, "UDP listener stopped");
-    }
-}
-
-/// Serve an already-bound UDP socket. This split keeps the production bind
-/// path small and allows an end-to-end test to use an OS-assigned port.
+/// Serve a bound public UDP port for one tunnel. Each public peer gets its own
+/// multiplexed stream and all peer tasks stop before the listener exits.
 pub async fn serve_udp_socket(
     socket: Arc<UdpSocket>,
-    registry: Arc<AgentRegistry>,
-    port: u16,
-) -> Result<(), std::io::Error> {
+    mux: Arc<Multiplexer>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) -> std::io::Result<()> {
     let sessions: UdpPeerSessions = Arc::new(Mutex::new(HashMap::new()));
     let mut buf = vec![0u8; star_tunnel::datagram::MAX_UDP_DATAGRAM_LEN];
 
-    loop {
-        let (len, peer) = socket.recv_from(&mut buf).await?;
+    let mut peers = tokio::task::JoinSet::new();
+    let result = loop {
+        let received = tokio::select! {
+            _ = &mut stop => break Ok(()),
+            _ = peers.join_next(), if !peers.is_empty() => continue,
+            received = socket.recv_from(&mut buf) => received,
+        };
+        let (len, peer) = match received {
+            Ok(datagram) => datagram,
+            Err(error) => break Err(error),
+        };
         let payload = Bytes::copy_from_slice(&buf[..len]);
 
         let current = sessions.lock().await.get(&peer).cloned();
@@ -581,7 +523,7 @@ pub async fn serve_udp_socket(
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     // UDP is lossy by contract. Dropping one overloaded peer's
                     // packet avoids head-of-line blocking every other peer.
-                    tracing::warn!(%peer, port, "dropping UDP datagram: peer queue full");
+                    tracing::warn!(%peer, "dropping UDP datagram: peer queue full");
                     continue;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -590,13 +532,10 @@ pub async fn serve_udp_socket(
             }
         }
 
-        let Some(mux) = registry.lookup_by_port(port) else {
-            continue;
-        };
         let stream = match mux.open_stream().await {
             Ok(stream) => stream,
             Err(error) => {
-                tracing::warn!(%peer, port, %error, "failed to open UDP peer stream");
+                tracing::warn!(%peer, %error, "failed to open UDP peer stream");
                 continue;
             }
         };
@@ -612,7 +551,7 @@ pub async fn serve_udp_socket(
 
         let peer_socket = socket.clone();
         let peer_sessions = sessions.clone();
-        tokio::spawn(async move {
+        peers.spawn(async move {
             bridge_udp_peer(peer_socket, peer, stream, rx).await;
             remove_udp_peer_if_current(&peer_sessions, peer, stream_id).await;
         });
@@ -621,7 +560,9 @@ pub async fn serve_udp_socket(
         // listener. If the bridge failed immediately, dropping this first
         // datagram is the correct UDP failure behavior.
         let _ = tx.try_send(payload);
-    }
+    };
+    peers.shutdown().await;
+    result
 }
 
 async fn bridge_udp_peer(
@@ -686,6 +627,7 @@ fn extract_subdomain(host: &str, domain: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::AgentRegistry;
     use star_proto::message::TunnelProtocol;
     use star_tunnel::Multiplexer;
     use star_tunnel::transport::memory;
@@ -830,7 +772,7 @@ mod tests {
         let agent_mux = Arc::new(Multiplexer::server(agent_transport));
         let info = registry
             .register(
-                agent_mux,
+                agent_mux.clone(),
                 "test-token".to_string(),
                 TunnelProtocol::Udp,
                 None,
@@ -840,12 +782,10 @@ mod tests {
             .unwrap();
         assert_eq!(info.assigned_port, Some(port));
 
-        let listener_task = {
-            let registry = registry.clone();
-            tokio::spawn(async move {
-                serve_udp_socket(public, registry, port).await.unwrap();
-            })
-        };
+        let (listener_stop, stopped) = tokio::sync::oneshot::channel();
+        let listener_task = tokio::spawn(async move {
+            serve_udp_socket(public, agent_mux, stopped).await.unwrap();
+        });
         let client_task = tokio::spawn(async move {
             while let Ok(stream) = client_mux.accept_stream().await {
                 tokio::spawn(async move {
@@ -895,7 +835,8 @@ mod tests {
             .unwrap();
         assert_eq!(&recv_a[..len], second);
 
-        listener_task.abort();
+        drop(listener_stop);
+        listener_task.await.unwrap();
         client_task.abort();
         echo_task.abort();
     }

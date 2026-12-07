@@ -895,71 +895,8 @@ async fn handle_tunnel_session(
         }
     };
 
-    tracing::info!("Tunnel registered");
-
-    let _ = mux
-        .send_control(ControlMessage::Assigned {
-            tunnel_id: info.tunnel_id.clone(),
-            public_url: info.public_url.clone(),
-            expires_at: None,
-        })
-        .await;
-
-    if let Some(port) = info.assigned_port {
-        let reg = state.registry.clone();
-        match info.protocol {
-            TunnelProtocol::Tcp => {
-                tokio::spawn(async move {
-                    router::spawn_tcp_port_listener(reg, "0.0.0.0".to_string(), port).await;
-                });
-            }
-            TunnelProtocol::Udp => {
-                tokio::spawn(async move {
-                    router::spawn_udp_port_listener(reg, "0.0.0.0".to_string(), port).await;
-                });
-            }
-            TunnelProtocol::Http => {}
-        }
-    }
-
-    let tunnel_id = info.tunnel_id.clone();
-    let registry = state.registry.clone();
-
-    let outcome = loop {
-        match mux.recv_control().await {
-            Ok(ControlMessage::Heartbeat {
-                metrics,
-                client_ts_ms,
-                link_stats,
-            }) => {
-                if let Some(ref stats) = link_stats {
-                    state.telemetry.record_link_snapshot(
-                        stats.transport.as_deref().unwrap_or(mux.transport_name()),
-                        stats.rtt_ms,
-                        stats.rtt_p99_ms,
-                        stats.jitter_ms,
-                        stats.loss_ppm.unwrap_or(0),
-                        stats.datagram_drops.unwrap_or(0),
-                    );
-                }
-                registry.update_heartbeat(&tunnel_id, metrics, link_stats);
-                let _ = mux
-                    .send_control(ControlMessage::HeartbeatAck {
-                        server_time: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs(),
-                        client_ts_ms,
-                    })
-                    .await;
-            }
-            Ok(ControlMessage::Shutdown { .. }) => break "closed",
-            Err(_) => break "closed",
-            _ => {}
-        }
-    };
-
-    registry.remove(&tunnel_id);
+    let outcome = run_registered_tunnel(mux, state.clone(), &info).await;
+    state.registry.remove(&info.tunnel_id);
     if authority_enabled && !info.is_superseded() {
         let release_operation = state
             .telemetry
@@ -987,6 +924,116 @@ async fn handle_tunnel_session(
                 serde_json::json!({"error_class": "authority_timeout"}),
             ),
         }
+    }
+    outcome
+}
+
+/// Bind before advertising the public address and keep all listener work scoped
+/// to this session. Dropping the stop sender also cleans up a cancelled session.
+async fn run_registered_tunnel(
+    mux: Arc<Multiplexer>,
+    state: Arc<AppState>,
+    info: &registry::TunnelInfo,
+) -> &'static str {
+    let (listener_stop, stopped) = tokio::sync::oneshot::channel();
+    let bound: std::io::Result<_> = async {
+        let Some(port) = info.assigned_port else {
+            return Ok(None);
+        };
+        match info.protocol {
+            TunnelProtocol::Tcp => {
+                let socket = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+                Ok(Some(tokio::spawn(router::serve_tcp_listener(
+                    socket,
+                    mux.clone(),
+                    stopped,
+                ))))
+            }
+            TunnelProtocol::Udp => {
+                let socket = Arc::new(tokio::net::UdpSocket::bind(("0.0.0.0", port)).await?);
+                Ok(Some(tokio::spawn(router::serve_udp_socket(
+                    socket,
+                    mux.clone(),
+                    stopped,
+                ))))
+            }
+            TunnelProtocol::Http => Ok(None),
+        }
+    }
+    .await;
+    let mut listener = match bound {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::warn!(%error, port = ?info.assigned_port, "failed to bind public tunnel port");
+            reject_tunnel(&mux, 5001, "public tunnel port unavailable").await;
+            return "error";
+        }
+    };
+
+    tracing::info!("Tunnel registered");
+    let outcome = if mux
+        .send_control(ControlMessage::Assigned {
+            tunnel_id: info.tunnel_id.clone(),
+            public_url: info.public_url.clone(),
+            expires_at: None,
+        })
+        .await
+        .is_err()
+    {
+        "closed"
+    } else {
+        loop {
+            let message = tokio::select! {
+                message = mux.recv_control() => message,
+                result = async {
+                    match listener.as_mut() {
+                        Some(task) => task.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    listener = None;
+                    tracing::warn!(?result, "public port listener stopped");
+                    break "error";
+                }
+            };
+            match message {
+                Ok(ControlMessage::Heartbeat {
+                    metrics,
+                    client_ts_ms,
+                    link_stats,
+                }) => {
+                    if let Some(ref stats) = link_stats {
+                        state.telemetry.record_link_snapshot(
+                            stats.transport.as_deref().unwrap_or(mux.transport_name()),
+                            stats.rtt_ms,
+                            stats.rtt_p99_ms,
+                            stats.jitter_ms,
+                            stats.loss_ppm.unwrap_or(0),
+                            stats.datagram_drops.unwrap_or(0),
+                        );
+                    }
+                    state
+                        .registry
+                        .update_heartbeat(&info.tunnel_id, metrics, link_stats);
+                    let _ = mux
+                        .send_control(ControlMessage::HeartbeatAck {
+                            server_time: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs(),
+                            client_ts_ms,
+                        })
+                        .await;
+                }
+                Ok(ControlMessage::Shutdown { .. }) => break "closed",
+                Err(_) => break "closed",
+                _ => {}
+            }
+        }
+    };
+    drop(listener_stop);
+    if let Some(task) = listener {
+        let _ = task.await;
     }
     outcome
 }

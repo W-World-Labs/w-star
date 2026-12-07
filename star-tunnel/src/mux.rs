@@ -280,6 +280,12 @@ impl MuxStream {
                 return Err(error.into());
             }
         };
+        self.bridge_tcp(tcp).await
+    }
+
+    /// Bridge an already-connected TCP socket, including independent half-close.
+    /// Cancelling this future drops both directions without detached tasks.
+    pub async fn bridge_tcp(self, tcp: tokio::net::TcpStream) -> Result<(), TunnelError> {
         let _ = tcp.set_nodelay(true);
 
         let (mut reader, writer) = self.split();
