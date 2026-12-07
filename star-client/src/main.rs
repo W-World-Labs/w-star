@@ -54,14 +54,14 @@ struct Cli {
 
     /// Physical tunnel transport selected from the control-plane agent endpoints.
     /// `auto` prefers QUIC -> KCP -> WebSocket with automatic fallback on UDP blocks.
+    /// Defaults to WebSocket, or `auto` for `quick`.
     #[arg(
         long,
         env = "STAR_TRANSPORT",
-        default_value = "websocket",
         value_parser = ["auto", "websocket", "tcp", "quic", "kcp"],
         global = true
     )]
-    transport: String,
+    transport: Option<String>,
 
     /// Tunnel readiness: `text` banners or one `json` event per connection on stdout.
     #[arg(
@@ -828,7 +828,7 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     let saved = config::StarConfig::load();
-    let transport = cli.transport.clone();
+    let transport = cli.transport.as_deref().unwrap_or("websocket");
     let output_format = if cli.output == "json" {
         tunnel::OutputFormat::Json
     } else {
@@ -900,7 +900,7 @@ async fn main() -> anyhow::Result<()> {
                 HttpPath::ConnectToken => {
                     let tok = token.as_ref().expect("ConnectToken implies --token");
                     if let Err(e) =
-                        connect_tunnel(&control_url, tok, port, &transport, output_format, |_| {})
+                        connect_tunnel(&control_url, tok, port, transport, output_format, |_| {})
                             .await
                     {
                         eprintln!("Failed to connect tunnel: {}", e);
@@ -938,7 +938,7 @@ async fn main() -> anyhow::Result<()> {
                         info.tcp_url.as_deref(),
                         info.quic_url.as_deref(),
                         info.kcp_url.as_deref(),
-                        &transport,
+                        transport,
                     ) {
                         Ok(endpoints) => endpoints,
                         Err(error) => {
@@ -955,7 +955,7 @@ async fn main() -> anyhow::Result<()> {
                         Some(tunnel::RefreshTarget {
                             control_url: control_url.clone(),
                             auth_token: info.authtoken.clone(),
-                            transport: transport.clone(),
+                            transport: transport.to_string(),
                         }),
                         tunnel::TunnelBannerMeta {
                             output: output_format,
@@ -993,7 +993,7 @@ async fn main() -> anyhow::Result<()> {
                 subdomain.as_deref(),
                 Some(&effective_agent_id),
                 "http",
-                &transport,
+                transport,
             )
             .await
             {
@@ -1016,7 +1016,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(tunnel::RefreshTarget {
                     control_url: control_url.clone(),
                     auth_token: authtoken.clone(),
-                    transport: transport.clone(),
+                    transport: transport.to_string(),
                 }),
                 tunnel::TunnelBannerMeta {
                     output: output_format,
@@ -1040,12 +1040,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
             // `star quick` defaults to `auto` (QUIC -> KCP -> WSS) unless explicitly overridden.
-            let effective_transport =
-                if transport == "websocket" && std::env::var("STAR_TRANSPORT").is_err() {
-                    "auto"
-                } else {
-                    transport.as_str()
-                };
+            let effective_transport = cli.transport.as_deref().unwrap_or("auto");
             let endpoints = match choose_transport_candidates(
                 &info.ws_url,
                 info.tcp_url.as_deref(),
@@ -1132,7 +1127,7 @@ async fn main() -> anyhow::Result<()> {
                 read_only,
             };
             if let Err(e) =
-                fileserver::serve_and_tunnel(cfg, &token, &control, &transport, output_format).await
+                fileserver::serve_and_tunnel(cfg, &token, &control, transport, output_format).await
             {
                 eprintln!("star serve failed: {e}");
                 std::process::exit(1);

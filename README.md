@@ -52,6 +52,8 @@ An explicit registration rejection exits with status 1 and explains the failure 
 
 Control-plane requests for tunnel creation, connect-token resolution, machine management, status and regions use a 5-second connection timeout and a 10-second total timeout, including response bodies. `status` and `regions` exit with status 1 on HTTP failures or invalid JSON. Optional direct-connection region lookup uses the same deadline and retains its fallback to the configured server.
 
+For control-plane tunnel commands, an explicit `--transport` takes precedence over `STAR_TRANSPORT`. When neither is set, `quick` uses `auto` (QUIC, then KCP when advertised, then WebSocket); other commands use WebSocket. `star quick --transport websocket` connects directly over WebSocket without attempting UDP transports first.
+
 ## Agent probes
 
 `star probe --samples 5` ranks agents using complete HTTP probe responses. Samples include connection setup, server processing and body transfer; a successful sample requires the expected agent ID and a positive acknowledgement. HTTP errors, malformed replies and timeouts count as failed probes. The HTTP tunnel agent selector uses the same checks with two samples per candidate and considers latency, jitter and failures together. Cancelling selection also cancels its outstanding probes.
