@@ -52,6 +52,8 @@ An explicit registration rejection exits with status 1 and explains the failure 
 
 Control-plane requests for tunnel creation, connect-token resolution, machine management, status and regions use a 5-second connection timeout and a 10-second total timeout, including response bodies. `status` and `regions` exit with status 1 on HTTP failures or invalid JSON. Optional direct-connection region lookup uses the same deadline and retains its fallback to the configured server.
 
+`star status` uses the W-ID credential saved by `star login` to list the signed-in user's tunnels. Missing or invalid credentials exit with status 1 and a login prompt. Public region discovery does not attach that credential.
+
 Direct tunnel commands (`star <port>`, `tcp`, `udp`, `tunnel`, and `http --server --token`) honor `--region`, including server URLs ending in `/ws`. Region precedence is the subcommand option, then the option before the subcommand, then `star config set-region`. HTTP agent probing also uses the saved region when no option is supplied. Unknown or unavailable regions retain the direct-server fallback.
 
 For control-plane tunnel commands, an explicit `--transport` takes precedence over `STAR_TRANSPORT`. When neither is set, `quick` uses `auto` (QUIC, then KCP when advertised, then WebSocket); other commands use WebSocket. `star quick --transport websocket` connects directly over WebSocket without attempting UDP transports first.

@@ -344,14 +344,19 @@ pub(crate) fn control_http_client() -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
-async fn get_control_json(url: &str) -> anyhow::Result<serde_json::Value> {
-    Ok(control_http_client()?
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
+async fn get_control_json(
+    url: &str,
+    user_token: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut request = control_http_client()?.get(url);
+    if let Some(token) = user_token {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await?;
+    if user_token.is_some() && response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        anyhow::bail!("Login expired or invalid. Run `star login` again.");
+    }
+    Ok(response.error_for_status()?.json().await?)
 }
 
 #[derive(serde::Serialize)]
@@ -1216,7 +1221,9 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::Status { control, server }) => {
             let base = effective_http_server(control, server, &saved);
             let url = format!("{}/v1/tunnels", base.trim_end_matches('/'));
-            let body = get_control_json(&url).await?;
+            let token = login::load_token()
+                .ok_or_else(|| anyhow::anyhow!("Not logged in. Run `star login` first."))?;
+            let body = get_control_json(&url, Some(&token)).await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
 
@@ -1224,7 +1231,7 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::Regions { control, server }) => {
             let base = effective_http_server(control, server, &saved);
             let url = format!("{}/v1/regions", base.trim_end_matches('/'));
-            let body = get_control_json(&url).await?;
+            let body = get_control_json(&url, None).await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
 
@@ -1439,7 +1446,7 @@ async fn resolve_ws_server(base_server: &str, region: Option<&str>) -> String {
     let http_url = ws_to_http(base_server.trim_end_matches('/').trim_end_matches("/ws"));
     let url = format!("{}/v1/regions", http_url.trim_end_matches('/'));
 
-    match get_control_json(&url).await {
+    match get_control_json(&url, None).await {
         Ok(body) => {
             if let Some(regions) = body["regions"].as_array() {
                 for r in regions {
