@@ -618,7 +618,10 @@ pub mod kcp {
     use std::time::Duration;
 
     use bytes::BytesMut;
-    use kcp_tokio::{KcpStream, config::KcpConfig};
+    use kcp_tokio::{
+        KcpStream,
+        config::{KcpConfig, NodeDelayConfig},
+    };
     use rustls_platform_verifier::ConfigVerifierExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::rustls::pki_types::ServerName;
@@ -706,16 +709,16 @@ pub mod kcp {
     }
 
     /// Shared KCP tuning for both peers. A conservative 1200-byte MTU avoids
-    /// IP fragmentation on common IPv4/IPv6 paths; fast mode and bounded
-    /// windows target interactive tunnel traffic while limiting late-evening
-    /// retransmission amplification.
+    /// IP fragmentation on common IPv4/IPv6 paths. Keep fast ACK recovery and
+    /// congestion control, with the normal RTO margin so small RTT variations
+    /// do not repeatedly collapse the send window on a long-distance link.
     pub fn star_kcp_config() -> KcpConfig {
         star_kcp_config_with(1200, 128, 128)
     }
 
     pub fn star_kcp_config_with(mtu: u32, snd_wnd: u32, rcv_wnd: u32) -> KcpConfig {
         KcpConfig::new()
-            .fast_mode()
+            .nodelay_config(NodeDelayConfig::custom(false, 8, 2, false))
             .window_size(snd_wnd.clamp(32, 512), rcv_wnd.clamp(32, 512))
             .mtu(mtu.clamp(576, 1400))
             .stream_mode(true)

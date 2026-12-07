@@ -27,7 +27,7 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 quinn = { version = "0.11.11", default-features = false, features = ["platform-verifier", "runtime-tokio", "rustls-ring"] }
-kcp-tokio = "0.7.0"
+kcp-tokio = "0.7.2"
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
 rustls-platform-verifier = "0.7.0"
 

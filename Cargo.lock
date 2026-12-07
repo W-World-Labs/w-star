@@ -1421,9 +1421,9 @@ dependencies = [
 
 [[package]]
 name = "kcp-core"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b01d49400496e95a0a3126ce5a3a575d7b45e4337fdc903606c1759b943835a8"
+checksum = "09241f64479f809e713e541d7ea249afa52c56e008173c2b64d52650c705593a"
 dependencies = [
  "bytes",
  "tracing",
@@ -1431,9 +1431,9 @@ dependencies = [
 
 [[package]]
 name = "kcp-tokio"
-version = "0.7.0"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfadc3df339a426dca20e1207d28dd90c0e8e3474b9e28a8138741d4043fca8e"
+checksum = "cf12aa5fbd2cdb2b4e03c2795f38f7ec179f14959d696195ca77d892013b24d9"
 dependencies = [
  "bytes",
  "dashmap",
