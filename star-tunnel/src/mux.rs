@@ -621,68 +621,72 @@ async fn run_event_loop<T: Transport>(
     shutdown: Arc<Notify>,
     metrics: Arc<LinkMetrics>,
 ) {
-    loop {
-        let depth = (PRIORITY_BUFFER_SIZE.saturating_sub(outbound.priority_tx.capacity()))
-            + (OUTBOUND_BUFFER_SIZE.saturating_sub(outbound.normal_tx.capacity()))
-            + outbound.datagram_q.len();
-        metrics.set_tx_queue_depth(depth as u32);
+    let forward = async {
+        loop {
+            let depth = (PRIORITY_BUFFER_SIZE.saturating_sub(outbound.priority_tx.capacity()))
+                + (OUTBOUND_BUFFER_SIZE.saturating_sub(outbound.normal_tx.capacity()))
+                + outbound.datagram_q.len();
+            metrics.set_tx_queue_depth(depth as u32);
 
-        // Drain high-priority frames (Control, Heartbeat, Close, HID input) first so
-        // bulk stream traffic can never starve interactive control or input paths.
-        if let Ok(frame) = priority_rx.try_recv() {
-            if send_outbound_frame(&mut transport, frame).await.is_err() {
-                break;
-            }
-            continue;
-        }
-
-        tokio::select! {
-            biased;
-
-            _ = shutdown.notified() => {
-                let _ = transport.close().await;
-                break;
+            // Drain high-priority frames (Control, Heartbeat, Close, HID input) first so
+            // bulk stream traffic can never starve interactive control or input paths.
+            if let Ok(frame) = priority_rx.try_recv() {
+                if send_outbound_frame(&mut transport, frame).await.is_err() {
+                    break;
+                }
+                continue;
             }
 
-            recv_result = transport.recv_next() => {
-                match recv_result {
-                    Ok(frame) => {
-                        if dispatch_inbound_frame(
-                            frame,
-                            &outbound,
-                            &control_tx,
-                            &accept_tx,
-                            &state,
-                            &metrics,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
+            tokio::select! {
+                biased;
+
+                recv_result = transport.recv_next() => {
+                    match recv_result {
+                        Ok(frame) => {
+                            if dispatch_inbound_frame(
+                                frame,
+                                &outbound,
+                                &control_tx,
+                                &accept_tx,
+                                &state,
+                                &metrics,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
                         }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
-            }
 
-            Some(frame) = priority_rx.recv() => {
-                if send_outbound_frame(&mut transport, frame).await.is_err() {
-                    break;
+                Some(frame) = priority_rx.recv() => {
+                    if send_outbound_frame(&mut transport, frame).await.is_err() {
+                        break;
+                    }
                 }
-            }
 
-            Some(frame) = outbound.datagram_q.pop_async() => {
-                if send_outbound_frame(&mut transport, frame).await.is_err() {
-                    break;
+                Some(frame) = outbound.datagram_q.pop_async() => {
+                    if send_outbound_frame(&mut transport, frame).await.is_err() {
+                        break;
+                    }
                 }
-            }
 
-            Some(frame) = normal_rx.recv() => {
-                if send_outbound_frame(&mut transport, frame).await.is_err() {
-                    break;
+                Some(frame) = normal_rx.recv() => {
+                    if send_outbound_frame(&mut transport, frame).await.is_err() {
+                        break;
+                    }
                 }
             }
         }
+    };
+
+    // Cancellation must also interrupt a blocked send or inbound dispatch.
+    tokio::select! {
+        biased;
+        _ = shutdown.notified() => {}
+        _ = forward => {}
     }
 
     outbound.datagram_q.close();
@@ -700,6 +704,9 @@ async fn run_event_loop<T: Transport>(
         dq.close();
         let _ = tx.try_send(Bytes::new());
     }
+    drop(control_tx);
+    drop(accept_tx);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), transport.close()).await;
 }
 
 async fn dispatch_inbound_frame(

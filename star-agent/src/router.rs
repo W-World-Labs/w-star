@@ -859,7 +859,13 @@ mod tests {
         let peer_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let payload_a = b"peer-a-first";
-        let payload_b = vec![0x5a; 32 * 1024];
+        // macOS limits UDP datagrams to 9216 bytes by default.
+        let payload_len = if cfg!(target_os = "macos") {
+            8 * 1024
+        } else {
+            32 * 1024
+        };
+        let payload_b = vec![0x5a; payload_len];
 
         peer_a.send_to(payload_a, public_addr).await.unwrap();
         peer_b.send_to(&payload_b, public_addr).await.unwrap();

@@ -113,8 +113,6 @@ pub async fn run_tunnel_with_options(
             continue;
         };
 
-        attempt = 0;
-
         let register = ControlMessage::Register {
             token: token.unwrap_or("anonymous").to_string(),
             metadata: Some(ClientMetadata {
@@ -129,12 +127,11 @@ pub async fn run_tunnel_with_options(
             requested_subdomain: subdomain.map(|s| s.to_string()),
         };
 
-        if mux.send_control(register).await.is_err() {
-            eprintln!("Failed to send register. Reconnecting...");
-            continue;
-        }
-
-        match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, mux.recv_control()).await {
+        let registration = async {
+            mux.send_control(register).await?;
+            mux.recv_control().await
+        };
+        match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, registration).await {
             Ok(Ok(ControlMessage::Assigned {
                 tunnel_id,
                 public_url,
@@ -153,26 +150,44 @@ pub async fn run_tunnel_with_options(
             }
             Ok(Ok(ControlMessage::Error { code, message })) => {
                 eprintln!("Server rejected: [{}] {}", code, message);
+                mux.shutdown().await;
                 return;
             }
             _ => {
                 eprintln!("Unexpected or timed-out response from server");
+                mux.shutdown().await;
+                let retry_delay = w_util::backoff::backoff_delay(base_delay, attempt, max_delay);
                 attempt = attempt.saturating_add(1);
+                tokio::time::sleep(retry_delay).await;
                 continue;
             }
         };
 
+        attempt = 0;
         let mux_heartbeat = mux.clone();
-        let heartbeat_task = tokio::spawn(async move {
+        let heartbeat_task = async move {
             run_heartbeat_probe_loop(mux_heartbeat, heartbeat_interval, max_misses).await;
-        });
+        };
 
         let mux_accept = mux.clone();
         let local_protocol = protocol;
-        let accept_task = tokio::spawn(async move {
-            while let Ok(stream) = mux_accept.accept_stream().await {
+        let accept_task = async move {
+            let mut streams = tokio::task::JoinSet::new();
+            loop {
+                let stream = tokio::select! {
+                    stream = mux_accept.accept_stream() => match stream {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    },
+                    result = streams.join_next(), if !streams.is_empty() => {
+                        if let Some(Err(error)) = result {
+                            tracing::warn!(%error, "local stream task failed");
+                        }
+                        continue;
+                    }
+                };
                 let port = local_port;
-                tokio::spawn(async move {
+                streams.spawn(async move {
                     match local_protocol {
                         TunnelProtocol::Udp => {
                             let local_addr = format!("127.0.0.1:{port}")
@@ -192,7 +207,7 @@ pub async fn run_tunnel_with_options(
                     }
                 });
             }
-        });
+        };
 
         tokio::select! {
             _ = heartbeat_task => {}
@@ -220,10 +235,14 @@ pub async fn run_tunnel_with_options(
 /// timestamps and trips fast blackhole failover after `max_misses` timeouts.
 async fn run_heartbeat_probe_loop(mux: Arc<Multiplexer>, interval: Duration, max_misses: u32) {
     let metrics = mux.metrics();
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_sent_ms: u64 = 0;
     loop {
-        tokio::time::sleep(interval).await;
+        ticks.tick().await;
 
-        let sent_ms = star_tunnel::metrics::now_millis();
+        let sent_ms = star_tunnel::metrics::now_millis().max(last_sent_ms.saturating_add(1));
+        last_sent_ms = sent_ms;
         let sent_at = Instant::now();
         let snap = metrics.snapshot();
         metrics.record_probe_sent();
@@ -233,11 +252,11 @@ async fn run_heartbeat_probe_loop(mux: Arc<Multiplexer>, interval: Duration, max
             client_ts_ms: Some(sent_ms),
             link_stats: Some(snap.to_proto()),
         };
-        if mux.send_control(msg).await.is_err() {
-            break;
-        }
-
-        match tokio::time::timeout(interval, wait_for_heartbeat_ack(&mux)).await {
+        let probe = async {
+            mux.send_control(msg).await?;
+            wait_for_heartbeat_ack(&mux, sent_ms).await
+        };
+        match tokio::time::timeout(interval, probe).await {
             Ok(Ok(true)) => {
                 metrics.record_rtt(sent_at.elapsed());
                 let updated = metrics.snapshot();
@@ -280,10 +299,17 @@ async fn run_heartbeat_probe_loop(mux: Arc<Multiplexer>, interval: Duration, max
     }
 }
 
-async fn wait_for_heartbeat_ack(mux: &Multiplexer) -> Result<bool, star_tunnel::TunnelError> {
+async fn wait_for_heartbeat_ack(
+    mux: &Multiplexer,
+    sent_ms: u64,
+) -> Result<bool, star_tunnel::TunnelError> {
     loop {
         match mux.recv_control().await? {
-            ControlMessage::HeartbeatAck { .. } => return Ok(true),
+            ControlMessage::HeartbeatAck { client_ts_ms, .. }
+                if client_ts_ms.is_none_or(|echo| echo == sent_ms) =>
+            {
+                return Ok(true);
+            }
             ControlMessage::Shutdown { reason } => {
                 tracing::warn!(%reason, "server initiated tunnel shutdown");
                 return Ok(false);
@@ -464,36 +490,36 @@ async fn bridge_stream_to_local(stream: star_tunnel::MuxStream, local_port: u16)
     let (mut reader, writer) = stream.split();
     let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp);
 
-    let tunnel_to_local = tokio::spawn(async move {
+    let tunnel_to_local = async move {
         let mut buf = [0u8; 32768];
         loop {
-            let n = match reader.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            if tcp_write.write_all(&buf[..n]).await.is_err() {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
                 break;
             }
+            tcp_write.write_all(&buf[..n]).await?;
         }
-    });
+        tcp_write.shutdown().await?;
+        Ok::<(), star_tunnel::TunnelError>(())
+    };
 
-    let local_to_tunnel = tokio::spawn(async move {
+    let local_to_tunnel = async move {
         let mut buf = [0u8; 32768];
         loop {
-            let n = match tcp_read.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            if writer.write(&buf[..n]).await.is_err() {
+            let n = tcp_read.read(&mut buf).await?;
+            if n == 0 {
                 break;
             }
+            writer.write(&buf[..n]).await?;
         }
         // Local origin finished (e.g. HTTP/1.0 close): half-close the tunnel
         // stream so the agent sees EOF and can return the full response.
-        let _ = writer.shutdown().await;
-    });
+        writer.shutdown().await
+    };
 
-    let _ = tokio::join!(tunnel_to_local, local_to_tunnel);
+    if let Err(error) = tokio::try_join!(tunnel_to_local, local_to_tunnel) {
+        tracing::debug!(%error, local_port, "local TCP bridge stopped");
+    }
 }
 
 fn hostname() -> Option<String> {
