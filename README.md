@@ -54,6 +54,8 @@ An explicit registration rejection exits with status 1 and explains the failure 
 
 TCP tunnels connect to the local service as soon as a public connection arrives, so services can send a greeting before the public client writes. This requires an updated agent and client or SDK; older clients still open the local connection on the first incoming payload.
 
+HTTP tunnels support HTTP/1.1 WebSocket upgrades, including subprotocols, authentication headers and opaque bidirectional frames. Upgrade requests must not contain a body. The local application handles WebSocket authentication and protocol negotiation; HTTP/2 extended CONNECT and other upgrade protocols are not supported.
+
 `star serve` streams file downloads through its existing WebDAV handler. Downloads support byte ranges for resuming, ETags and conditional requests, while retaining the directory listing, password authentication and path confinement.
 
 Browser uploads accept one file per request and replace the destination only after the complete form is valid. Failed or interrupted uploads remove their temporary files and preserve the previous destination. The directory field must be valid UTF-8 and at most 4096 bytes; duplicate file or directory fields are rejected.

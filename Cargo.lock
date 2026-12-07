@@ -2665,6 +2665,8 @@ dependencies = [
  "bytes",
  "futures-util",
  "httparse",
+ "hyper",
+ "hyper-util",
  "kcp-tokio",
  "quinn",
  "rcgen",

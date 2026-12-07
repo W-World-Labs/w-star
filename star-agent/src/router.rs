@@ -11,6 +11,7 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -73,7 +74,7 @@ impl Drop for HttpStreamCleanup {
 /// HTTP reverse proxy: routes inbound requests through the tunnel to the client's local port.
 pub async fn handle_http_proxy(
     State(state): State<Arc<AppState>>,
-    req: Request<Body>,
+    mut req: Request<Body>,
 ) -> impl IntoResponse {
     // Approach-A audit: stamp the start the moment the request lands, so the
     // recorded latency covers the whole tunnel round-trip. Capture caller IP
@@ -126,8 +127,29 @@ pub async fn handle_http_proxy(
     let uri = req.uri().clone();
     let headers = req.headers().clone();
 
-    let Some(mut head) = build_forward_request_head(&method, &uri, &headers) else {
+    let websocket_upgrade = method == Method::GET
+        && request_version == axum::http::Version::HTTP_11
+        && websocket_upgrade_headers(&headers);
+    let Some(mut head) = build_forward_request_head(&method, &uri, &headers, websocket_upgrade)
+    else {
         return (StatusCode::BAD_REQUEST, "invalid connection header").into_response();
+    };
+    let on_upgrade = if websocket_upgrade {
+        if headers.contains_key(axum::http::header::TRANSFER_ENCODING)
+            || headers
+                .get_all(axum::http::header::CONTENT_LENGTH)
+                .iter()
+                .any(|value| value != "0")
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                "WebSocket handshake must not have a body",
+            )
+                .into_response();
+        }
+        Some(hyper::upgrade::on(&mut req))
+    } else {
+        None
     };
 
     // Open a stream to the client
@@ -234,12 +256,10 @@ pub async fn handle_http_proxy(
                     else {
                         break None;
                     };
-                    if status.is_informational() {
-                        // Interim responses precede the final response. Protocol upgrades
-                        // require a separate bidirectional proxy path.
-                        if status == StatusCode::SWITCHING_PROTOCOLS {
-                            break None;
-                        }
+                    if status == StatusCode::SWITCHING_PROTOCOLS && !websocket_upgrade {
+                        break None;
+                    }
+                    if status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS {
                         head_buf.drain(..end);
                         continue;
                     }
@@ -289,11 +309,6 @@ pub async fn handle_http_proxy(
         || status == StatusCode::NO_CONTENT
         || status == StatusCode::NOT_MODIFIED;
 
-    // Producer task: emit the body according to its framing into the body
-    // channel, counting bytes; on completion emit the observe-only audit record
-    // (full round-trip latency) and release the tunnel stream. The response
-    // returns immediately and its body streams from `rx` — never buffered here.
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let audit = state.audit.clone();
     let wid_sub = state.registry.wid_sub_for_subdomain(&subdomain);
     let audit_path = truncate_path(&redact_query(
@@ -303,6 +318,81 @@ pub async fn handle_http_proxy(
     let audit_subdomain = subdomain.clone();
     let audit_method = method.to_string();
     let audit_host = host.clone();
+    let record_audit = move |req_bytes, resp_bytes| {
+        if let Some(logger) = audit {
+            logger.try_send(AuditRecord {
+                ts: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+                subdomain: audit_subdomain,
+                wid_sub,
+                method: audit_method,
+                host: audit_host,
+                path: audit_path,
+                status: status_u16,
+                req_bytes,
+                resp_bytes,
+                latency_ms: start.elapsed().as_millis() as u64,
+                caller_ip,
+            });
+        }
+    };
+    if let Some(on_upgrade) = on_upgrade.filter(|_| status == StatusCode::SWITCHING_PROTOCOLS) {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = status;
+        *response.headers_mut() = resp_headers;
+        tokio::spawn(async move {
+            let mut sent_bytes = req_bytes;
+            let mut received_bytes = 0;
+            let result: Result<(), star_tunnel::TunnelError> = async {
+                let upgraded = tokio::time::timeout(Duration::from_secs(5), on_upgrade)
+                    .await
+                    .map_err(|_| {
+                        star_tunnel::TunnelError::Transport("HTTP upgrade timed out".into())
+                    })?
+                    .map_err(|error| star_tunnel::TunnelError::Transport(error.to_string()))?;
+                let (mut public_read, mut public_write) =
+                    tokio::io::split(hyper_util::rt::TokioIo::new(upgraded));
+                let to_public = async {
+                    public_write.write_all(&leftover).await?;
+                    received_bytes += leftover.len() as u64;
+                    let mut buffer = [0; TUNNEL_WRITE_CHUNK];
+                    loop {
+                        let count = sreader.read(&mut buffer).await?;
+                        if count == 0 {
+                            public_write.shutdown().await?;
+                            return Ok::<(), star_tunnel::TunnelError>(());
+                        }
+                        public_write.write_all(&buffer[..count]).await?;
+                        received_bytes += count as u64;
+                    }
+                };
+                let to_origin = async {
+                    let mut buffer = [0; TUNNEL_WRITE_CHUNK];
+                    loop {
+                        let count = public_read.read(&mut buffer).await?;
+                        if count == 0 {
+                            return swriter.shutdown().await;
+                        }
+                        swriter.write(&buffer[..count]).await?;
+                        sent_bytes += count as u64;
+                    }
+                };
+                tokio::try_join!(to_public, to_origin).map(|_| ())
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::debug!(%error, "upgraded HTTP connection ended");
+            }
+            stream_cleanup.close().await;
+            record_audit(sent_bytes, received_bytes);
+        });
+        return response;
+    }
+    // Stream the ordinary response body; retain the same audit and stream
+    // cleanup ownership for both HTTP responses and upgraded connections.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     tokio::spawn(async move {
         let mut resp_bytes: u64 = 0;
         let result: std::io::Result<()> = async {
@@ -385,24 +475,7 @@ pub async fn handle_http_proxy(
         }
         // Release the client's bridge.
         stream_cleanup.close().await;
-        if let Some(logger) = audit {
-            logger.try_send(AuditRecord {
-                ts: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0),
-                subdomain: audit_subdomain,
-                wid_sub,
-                method: audit_method,
-                host: audit_host,
-                path: audit_path,
-                status: status_u16,
-                req_bytes,
-                resp_bytes,
-                latency_ms: start.elapsed().as_millis() as u64,
-                caller_ip,
-            });
-        }
+        record_audit(req_bytes, resp_bytes);
     });
 
     let mut builder = Response::builder().status(status);
@@ -441,7 +514,12 @@ pub async fn handle_http_proxy(
 /// Build a raw HTTP/1.1 request head while preserving opaque field values.
 /// The caller adds the body length after stripping hop-specific/original framing
 /// headers. Request connection closure to release the local origin promptly.
-fn build_forward_request_head(method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<Vec<u8>> {
+fn build_forward_request_head(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    websocket_upgrade: bool,
+) -> Option<Vec<u8>> {
     let mut headers = headers.clone();
     strip_forwarding_headers(&mut headers)?;
     let mut raw = format!("{} {} HTTP/1.1\r\n", method, uri).into_bytes();
@@ -451,13 +529,35 @@ fn build_forward_request_head(method: &Method, uri: &Uri, headers: &HeaderMap) -
         raw.extend_from_slice(value.as_bytes());
         raw.extend_from_slice(b"\r\n");
     }
-    raw.extend_from_slice(b"connection: close\r\n");
+    // Rebuild only the negotiated upgrade fields after stripping hop headers.
+    if websocket_upgrade {
+        raw.extend_from_slice(b"connection: upgrade\r\nupgrade: websocket\r\n");
+    } else {
+        raw.extend_from_slice(b"connection: close\r\n");
+    }
     Some(raw)
 }
 
 /// Find the `\r\n\r\n` header terminator, returning the index of its first byte.
 fn find_header_terminator(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn websocket_upgrade_headers(headers: &HeaderMap) -> bool {
+    let mut protocols = headers.get_all(axum::http::header::UPGRADE).iter();
+    protocols
+        .next()
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        && protocols.next().is_none()
+        && headers
+            .get_all(axum::http::header::CONNECTION)
+            .iter()
+            .any(|value| {
+                value
+                    .as_bytes()
+                    .split(|&b| b == b',')
+                    .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+            })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,7 +610,20 @@ fn parse_response_head(head: &[u8]) -> Option<(StatusCode, HeaderMap, ResponseFr
     if is_chunked && content_length.is_some() {
         return None;
     }
+    let upgrade = status == StatusCode::SWITCHING_PROTOCOLS;
+    if upgrade
+        && (response.version != Some(1)
+            || !websocket_upgrade_headers(&headers)
+            || is_chunked
+            || content_length.is_some())
+    {
+        return None;
+    }
     strip_forwarding_headers(&mut headers)?;
+    if upgrade {
+        headers.insert(axum::http::header::CONNECTION, "upgrade".parse().ok()?);
+        headers.insert(axum::http::header::UPGRADE, "websocket".parse().ok()?);
+    }
     let framing = if is_chunked {
         ResponseFraming::Chunked
     } else if let Some(length) = content_length {
@@ -776,10 +889,11 @@ mod tests {
         headers.insert("host", "files.a.example.com".parse().unwrap());
         headers.insert("content-length", "999".parse().unwrap()); // stale, must be dropped
         let uri: Uri = "/dir/file.txt?q=1".parse().unwrap();
-        let head =
-            String::from_utf8(build_forward_request_head(&Method::GET, &uri, &headers).unwrap())
-                .unwrap()
-                .to_lowercase();
+        let head = String::from_utf8(
+            build_forward_request_head(&Method::GET, &uri, &headers, false).unwrap(),
+        )
+        .unwrap()
+        .to_lowercase();
 
         assert!(
             head.starts_with("get /dir/file.txt?q=1 http/1.1\r\n"),
