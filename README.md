@@ -6,6 +6,10 @@ The hosted control plane is https://http.vg. With a local HTTP service running o
 
 The control plane serves its current API contract at `/openapi.json` (also `/api/openapi.json` and `/v1/openapi.json`). The repository's [OpenAPI snapshot](openapi.json) is exported from that endpoint and includes machine registration, host heartbeats and P2P signaling.
 
+## Relay clusters and CDN integration
+
+Agents currently own their tunnel connections locally. A load balancer must send a tunnel to its owning agent; cross-agent forwarding and automatic ownership migration are not implemented. The [relay and W-CDN integration analysis](docs/relay-cdn-integration.md) describes the verified boundaries, a staged implementation and acceptance criteria.
+
 ## Build
 
 Build the dashboard with `npm ci && npm run build` in `star-control/web`, then run `cargo build --workspace --release --locked` from the repository root. The nine shared libraries in `vendor/` are pinned to the versions in Cargo.lock. Their license texts and notices are included alongside the source.
@@ -55,6 +59,8 @@ An explicit registration rejection exits with status 1 and explains the failure 
 TCP tunnels connect to the local service as soon as a public connection arrives, so services can send a greeting before the public client writes. This requires an updated agent and client or SDK; older clients still open the local connection on the first incoming payload.
 
 HTTP tunnels support HTTP/1.1 WebSocket upgrades, including subprotocols, authentication headers and opaque bidirectional frames. Upgrade requests must not contain a body. The local application handles WebSocket authentication and protocol negotiation; HTTP/2 extended CONNECT and other upgrade protocols are not supported. Tunnel hostnames below `STAR_AGENT_DOMAIN` own their full path space, including `/ws`, `/v1/health` and `/v1/probe`; agent endpoints remain available on the agent host.
+
+Front proxies must also support early responses during an incomplete upload. See the [HTTP ingress notes](docs/http-ingress.md) for Caddy's HTTP/1 duplex option and end-to-end acceptance boundaries.
 
 `star serve` streams file downloads through its existing WebDAV handler. Downloads support byte ranges for resuming, ETags and conditional requests, while retaining the directory listing, password authentication and path confinement.
 
