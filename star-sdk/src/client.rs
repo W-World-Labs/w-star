@@ -4,7 +4,6 @@ use std::time::Duration;
 use star_proto::ControlMessage;
 use star_proto::message::{ClientMetadata, TunnelProtocol};
 use star_tunnel::Multiplexer;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::SdkError;
 use crate::transport::SdkWsTransport;
@@ -150,24 +149,37 @@ impl StarClient {
         let local_port = opts.local_port;
         let local_protocol = opts.protocol;
         let accept_task = tokio::spawn(async move {
-            while let Ok(stream) = mux_accept.accept_stream().await {
-                tokio::spawn(async move {
-                    match local_protocol {
+            let mut streams = tokio::task::JoinSet::new();
+            loop {
+                let stream = tokio::select! {
+                    stream = mux_accept.accept_stream() => match stream {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    },
+                    result = streams.join_next(), if !streams.is_empty() => {
+                        if let Some(Err(error)) = result {
+                            tracing::warn!(%error, "local stream task failed");
+                        }
+                        continue;
+                    }
+                };
+                streams.spawn(async move {
+                    let local_addr = ([127, 0, 0, 1], local_port).into();
+                    let result = match local_protocol {
                         TunnelProtocol::Udp => {
-                            let local_addr = format!("127.0.0.1:{local_port}")
-                                .parse()
-                                .expect("valid local UDP address");
-                            let _ = star_tunnel::datagram::bridge_udp_stream_to_local(
-                                stream, local_addr,
-                            )
-                            .await;
+                            star_tunnel::datagram::bridge_udp_stream_to_local(stream, local_addr)
+                                .await
                         }
                         TunnelProtocol::Tcp | TunnelProtocol::Http => {
-                            bridge_to_local(stream, local_port).await;
+                            stream.bridge_to_tcp(local_addr).await
                         }
+                    };
+                    if let Err(error) = result {
+                        tracing::debug!(%error, local_port, "local stream bridge stopped");
                     }
                 });
             }
+            streams.shutdown().await;
         });
 
         let _ = setup_done.send(());
@@ -185,45 +197,4 @@ impl StarClient {
         // This would query the server's REST API
         Ok(vec![])
     }
-}
-
-async fn bridge_to_local(stream: star_tunnel::MuxStream, local_port: u16) {
-    let tcp = match tokio::net::TcpStream::connect(format!("127.0.0.1:{}", local_port)).await {
-        Ok(t) => t,
-        Err(_) => {
-            let _ = stream.shutdown().await;
-            return;
-        }
-    };
-
-    let (mut reader, writer) = stream.split();
-    let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp);
-
-    let t1 = tokio::spawn(async move {
-        let mut buf = [0u8; 32768];
-        loop {
-            let n = match reader.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            if tcp_write.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let t2 = tokio::spawn(async move {
-        let mut buf = [0u8; 32768];
-        loop {
-            let n = match tcp_read.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            if writer.write(&buf[..n]).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let _ = tokio::join!(t1, t2);
 }

@@ -34,9 +34,11 @@ impl TunnelHandle {
         &self.tunnel_id
     }
 
+    /// Close the tunnel and wait for its local forwarding tasks to stop.
     pub async fn close(self) {
         self.mux.shutdown().await;
         self._heartbeat_task.abort();
-        self._accept_task.abort();
+        let _ = self._heartbeat_task.await;
+        let _ = self._accept_task.await;
     }
 }

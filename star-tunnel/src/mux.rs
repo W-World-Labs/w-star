@@ -1,6 +1,8 @@
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify, mpsc};
 
 use bytes::Bytes;
@@ -226,6 +228,51 @@ impl MuxStream {
 
     pub fn max_datagram_payload(&self) -> Option<usize> {
         self.outbound.max_datagram_payload
+    }
+
+    /// Bridge this stream to TCP, forwarding EOF independently in each direction.
+    /// Both directions stop on error or when this future is cancelled.
+    pub async fn bridge_to_tcp(self, local_addr: SocketAddr) -> Result<(), TunnelError> {
+        let tcp = match tokio::net::TcpStream::connect(local_addr).await {
+            Ok(tcp) => tcp,
+            Err(error) => {
+                let _ = self.shutdown().await;
+                return Err(error.into());
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+
+        let (mut reader, writer) = self.split();
+        let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp);
+
+        let tunnel_to_local = async move {
+            let mut buf = [0u8; 32768];
+            loop {
+                let n = reader.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                tcp_write.write_all(&buf[..n]).await?;
+            }
+            tcp_write.shutdown().await?;
+            Ok::<(), TunnelError>(())
+        };
+
+        let local_to_tunnel = async move {
+            let mut buf = [0u8; 32768];
+            loop {
+                let n = tcp_read.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                writer.write(&buf[..n]).await?;
+            }
+            // Local origin finished (e.g. HTTP/1.0 close): half-close the tunnel
+            // stream so the agent sees EOF and can return the full response.
+            writer.shutdown().await
+        };
+
+        tokio::try_join!(tunnel_to_local, local_to_tunnel).map(|_| ())
     }
 
     /// Split into independent read and write halves to avoid Mutex deadlocks

@@ -4,7 +4,6 @@ use std::time::Duration;
 use star_proto::ControlMessage;
 use star_proto::message::{ClientMetadata, TunnelProtocol};
 use star_tunnel::Multiplexer;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::ws_transport::ClientWsTransport;
 
@@ -152,11 +151,9 @@ pub async fn run_tunnel_with_options(
                 };
                 let port = local_port;
                 streams.spawn(async move {
+                    let local_addr = ([127, 0, 0, 1], port).into();
                     match local_protocol {
                         TunnelProtocol::Udp => {
-                            let local_addr = format!("127.0.0.1:{port}")
-                                .parse()
-                                .expect("valid local UDP address");
                             if let Err(error) = star_tunnel::datagram::bridge_udp_stream_to_local(
                                 stream, local_addr,
                             )
@@ -166,7 +163,9 @@ pub async fn run_tunnel_with_options(
                             }
                         }
                         TunnelProtocol::Tcp | TunnelProtocol::Http => {
-                            bridge_stream_to_local(stream, port).await;
+                            if let Err(error) = stream.bridge_to_tcp(local_addr).await {
+                                tracing::debug!(%error, port, "local TCP bridge stopped");
+                            }
                         }
                     }
                 });
@@ -349,53 +348,6 @@ fn emit_ready_banner(
     eprintln!();
     eprintln!("Forwarding                    {} -> {}", public_url, local);
     eprintln!();
-}
-
-async fn bridge_stream_to_local(stream: star_tunnel::MuxStream, local_port: u16) {
-    let local_addr = format!("127.0.0.1:{}", local_port);
-    let tcp = match tokio::net::TcpStream::connect(&local_addr).await {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!("Failed to connect to local port {}: {}", local_port, e);
-            let _ = stream.shutdown().await;
-            return;
-        }
-    };
-    let _ = tcp.set_nodelay(true);
-
-    let (mut reader, writer) = stream.split();
-    let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp);
-
-    let tunnel_to_local = async move {
-        let mut buf = [0u8; 32768];
-        loop {
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            tcp_write.write_all(&buf[..n]).await?;
-        }
-        tcp_write.shutdown().await?;
-        Ok::<(), star_tunnel::TunnelError>(())
-    };
-
-    let local_to_tunnel = async move {
-        let mut buf = [0u8; 32768];
-        loop {
-            let n = tcp_read.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            writer.write(&buf[..n]).await?;
-        }
-        // Local origin finished (e.g. HTTP/1.0 close): half-close the tunnel
-        // stream so the agent sees EOF and can return the full response.
-        writer.shutdown().await
-    };
-
-    if let Err(error) = tokio::try_join!(tunnel_to_local, local_to_tunnel) {
-        tracing::debug!(%error, local_port, "local TCP bridge stopped");
-    }
 }
 
 fn hostname() -> Option<String> {
