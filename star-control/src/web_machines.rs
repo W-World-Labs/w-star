@@ -301,7 +301,16 @@ pub async fn connect_machine(
         relay_kcp_url: best_agent.as_ref().and_then(|a| a.kcp_url.clone()),
         created_at: std::time::Instant::now(),
     };
-    st.cp.queue_machine_connect(machine.id.clone(), invite);
+    if !st.cp.queue_machine_connect(machine.id.clone(), invite) {
+        st.cp.p2p.remove_session(&session_id);
+        return (
+            StatusCode::CONFLICT,
+            Json(
+                serde_json::json!({"error": "machine already has a pending connection invitation"}),
+            ),
+        )
+            .into_response();
+    }
 
     let now = auth::now_secs_pub();
     let relay_json = best_agent.map(|a| {
@@ -327,6 +336,9 @@ pub async fn connect_machine(
 
 #[derive(Debug, Default, Deserialize)]
 pub struct MachineHeartbeatRequest {
+    /// Older hosts omit this field and continue accepting one pending invitation.
+    #[serde(default)]
+    pub accept_connections: Option<bool>,
     #[serde(default)]
     pub os: Option<String>,
     #[serde(default)]
@@ -422,7 +434,14 @@ pub async fn machine_heartbeat(
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response(),
     }
 
-    let pending_connect = st.cp.take_machine_connect(&machine.id);
+    let pending_connect = st.cp.take_machine_connect(&machine.id).filter(|invite| {
+        if body.accept_connections == Some(false) {
+            st.cp.p2p.reject_busy(&invite.session_id);
+            false
+        } else {
+            true
+        }
+    });
     Json(serde_json::json!({
         "ok": true,
         "machine_id": machine.id,

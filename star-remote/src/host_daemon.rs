@@ -62,11 +62,17 @@ pub async fn run_host_daemon(cfg: HostDaemonConfig) -> anyhow::Result<()> {
         result = async {
             loop {
                 ticks.tick().await;
+                while let Some(result) = sessions.try_join_next() {
+                    if let Err(error) = result {
+                        eprintln!("P2P session task failed: {error}");
+                    }
+                }
                 let resp = http
                     .post(&hb_url)
                     .timeout(interval.min(Duration::from_secs(10)))
                     .bearer_auth(&cfg.machine_token)
                     .json(&serde_json::json!({
+                        "accept_connections": sessions.len() < 4,
                         "os": std::env::consts::OS,
                         "arch": std::env::consts::ARCH,
                         "hostname": hostname,
@@ -90,11 +96,6 @@ pub async fn run_host_daemon(cfg: HostDaemonConfig) -> anyhow::Result<()> {
                         if body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
                             eprintln!("Invalid heartbeat response: missing success acknowledgement");
                             continue;
-                        }
-                        while let Some(result) = sessions.try_join_next() {
-                            if let Err(error) = result {
-                                eprintln!("P2P session task failed: {error}");
-                            }
                         }
                         if !announced_online {
                             eprintln!("Star Remote Host online; waiting for owner connections");

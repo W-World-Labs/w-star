@@ -523,12 +523,16 @@
     },
     "/v1/machines/heartbeat": {
       "post": {
-        "description": "Requires the per-machine bearer, not the owner's W-ID token. Optional fields update machine metadata. A successful heartbeat consumes at most one unexpired pending invitation.",
+        "description": "Requires the per-machine bearer, not the owner's W-ID token. Optional fields update machine metadata. A successful heartbeat consumes at most one unexpired pending invitation. accept_connections=false rejects that invitation as host busy instead of returning it; its viewer receives 409 when polling or answering. Omission preserves older hosts' accepting behavior.",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "properties": {
+                  "accept_connections": {
+                    "default": true,
+                    "type": "boolean"
+                  },
                   "agent_id": {
                     "type": "string"
                   },
@@ -684,7 +688,7 @@
         }
       ],
       "post": {
-        "description": "Creates a 60-second signaling session. The host supplies initiator candidates; the viewer supplies responder candidates here or through /answer. A newer invitation replaces this machine's pending invitation. This endpoint does not itself establish a transport or start a desktop.",
+        "description": "Creates a 60-second signaling session. The host supplies initiator candidates; the viewer supplies responder candidates here or through /answer. A machine with an unconsumed invitation returns 409 without replacing it. This endpoint does not itself establish a transport or start a desktop.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -719,6 +723,9 @@
           },
           "404": {
             "description": "Machine not found"
+          },
+          "409": {
+            "description": "Machine already has a pending invitation"
           },
           "429": {
             "description": "Signaling capacity reached"
@@ -806,6 +813,9 @@
           },
           "404": {
             "description": "Session not found or expired"
+          },
+          "409": {
+            "description": "Machine host is busy"
           }
         },
         "security": [
@@ -882,7 +892,7 @@
             "description": "Session not found or expired"
           },
           "409": {
-            "description": "Peer candidates already registered"
+            "description": "Peer candidates already registered or machine host is busy"
           }
         },
         "security": [],

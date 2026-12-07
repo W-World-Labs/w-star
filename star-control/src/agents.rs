@@ -87,11 +87,18 @@ impl ControlPlane {
         }
     }
 
-    pub fn queue_machine_connect(&self, machine_id: String, invite: PendingMachineConnect) {
+    /// Reserve the machine's pending invitation without replacing another owner request.
+    pub fn queue_machine_connect(&self, machine_id: String, invite: PendingMachineConnect) -> bool {
         let now = Instant::now();
         self.pending_machine_connects
             .retain(|_, v| now.duration_since(v.created_at) < Duration::from_secs(60));
-        self.pending_machine_connects.insert(machine_id, invite);
+        match self.pending_machine_connects.entry(machine_id) {
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(invite);
+                true
+            }
+            dashmap::mapref::entry::Entry::Occupied(_) => false,
+        }
     }
 
     pub fn take_machine_connect(&self, machine_id: &str) -> Option<PendingMachineConnect> {

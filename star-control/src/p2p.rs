@@ -52,6 +52,7 @@ pub(crate) fn validate_candidates(candidates: &[PeerCandidate]) -> Result<(), &'
 #[derive(Debug, Clone)]
 struct P2pSession {
     token_hash: String,
+    host_busy: bool,
     initiator_candidates: Vec<PeerCandidate>,
     responder_candidates: Option<Vec<PeerCandidate>>,
     created_at: Instant,
@@ -87,12 +88,24 @@ impl P2pSignalingHub {
             session_id.clone(),
             P2pSession {
                 token_hash,
+                host_busy: false,
                 initiator_candidates: candidates,
                 responder_candidates,
                 created_at: Instant::now(),
             },
         );
         Ok((session_id, session_token))
+    }
+
+    pub(crate) fn remove_session(&self, session_id: &str) {
+        self.sessions.lock().unwrap().remove(session_id);
+    }
+
+    /// A machine heartbeat may reject its own queued invitation when all slots are used.
+    pub(crate) fn reject_busy(&self, session_id: &str) {
+        if let Some(session) = self.sessions.lock().unwrap().get_mut(session_id) {
+            session.host_busy = true;
+        }
     }
 }
 
@@ -223,6 +236,14 @@ pub async fn answer_session(
             .into_response();
     }
 
+    if entry.host_busy {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "machine host is busy; retry when a session ends"})),
+        )
+            .into_response();
+    }
+
     let existing = if body.initiator {
         Some(&entry.initiator_candidates)
     } else {
@@ -284,6 +305,14 @@ pub async fn get_session(
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({"error": "invalid session token"})),
+        )
+            .into_response();
+    }
+
+    if entry.host_busy {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "machine host is busy; retry when a session ends"})),
         )
             .into_response();
     }

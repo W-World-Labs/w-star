@@ -138,7 +138,7 @@ pub async fn handler() -> impl IntoResponse {
                 "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
                 "post": {
                     "summary": "Create a machine rendezvous and queue its invitation",
-                    "description": "Creates a 60-second signaling session. The host supplies initiator candidates; the viewer supplies responder candidates here or through /answer. A newer invitation replaces this machine's pending invitation. This endpoint does not itself establish a transport or start a desktop.",
+                    "description": "Creates a 60-second signaling session. The host supplies initiator candidates; the viewer supplies responder candidates here or through /answer. A machine with an unconsumed invitation returns 409 without replacing it. This endpoint does not itself establish a transport or start a desktop.",
                     "security": [{"wIdBearer": []}, {"starSession": []}],
                     "responses": {
                         "200": {
@@ -146,6 +146,7 @@ pub async fn handler() -> impl IntoResponse {
                         },
                         "400": {"description": "Invalid candidates"},
                         "404": {"description": "Machine not found"},
+                        "409": {"description": "Machine already has a pending invitation"},
                         "429": {"description": "Signaling capacity reached"},
                         "401": {"description": "Missing or invalid user credentials"},
                         "503": {"description": "W-ID identity service unavailable"}
@@ -169,7 +170,7 @@ pub async fn handler() -> impl IntoResponse {
             "/v1/machines/heartbeat": {
                 "post": {
                     "summary": "Report host liveness and receive a pending invitation",
-                    "description": "Requires the per-machine bearer, not the owner's W-ID token. Optional fields update machine metadata. A successful heartbeat consumes at most one unexpired pending invitation.",
+                    "description": "Requires the per-machine bearer, not the owner's W-ID token. Optional fields update machine metadata. A successful heartbeat consumes at most one unexpired pending invitation. accept_connections=false rejects that invitation as host busy instead of returning it; its viewer receives 409 when polling or answering. Omission preserves older hosts' accepting behavior.",
                     "security": [{"machineBearer": []}],
                     "responses": {
                         "200": {
@@ -186,6 +187,7 @@ pub async fn handler() -> impl IntoResponse {
                                 "schema": {
                                     "type": "object",
                                     "properties": {
+                                        "accept_connections": {"type": "boolean", "default": true},
                                         "os": {"type": "string"},
                                         "arch": {"type": "string"},
                                         "hostname": {"type": "string"},
@@ -240,7 +242,8 @@ pub async fn handler() -> impl IntoResponse {
                         },
                         "401": {"description": "Missing X-P2P-Token"},
                         "403": {"description": "Invalid session token"},
-                        "404": {"description": "Session not found or expired"}
+                        "404": {"description": "Session not found or expired"},
+                        "409": {"description": "Machine host is busy"}
                     }
                 }
             },
@@ -255,7 +258,7 @@ pub async fn handler() -> impl IntoResponse {
                         "400": {"description": "Invalid candidates"},
                         "403": {"description": "Invalid session token"},
                         "404": {"description": "Session not found or expired"},
-                        "409": {"description": "Peer candidates already registered"}
+                        "409": {"description": "Peer candidates already registered or machine host is busy"}
                     },
                     "requestBody": {
                         "required": true,

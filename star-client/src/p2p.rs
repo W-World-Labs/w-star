@@ -408,14 +408,19 @@ async fn wait_for_candidates(
                 }
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
-            body = http
+            let response = http
                 .get(&url)
                 .header("x-p2p-token", session_token)
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
                 .await?;
+            if !response.status().is_success() {
+                anyhow::bail!(
+                    "P2P session failed ({}): {}",
+                    response.status(),
+                    response.text().await.unwrap_or_default()
+                );
+            }
+            body = response.json().await?;
         }
     })
     .await

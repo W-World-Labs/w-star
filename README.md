@@ -38,6 +38,8 @@ On the viewer machine, run `star machines connect <machine-id> --join --listen-p
 
 This forwards one UDP service. The direct bridge uses application-provided encryption; full desktop capture, audio and input integration remains a separate prototype. Automatic relay fallback for this CLI flow is not implemented. An inactive bridge closes after 60 seconds; revoking the machine token stops the host at its next heartbeat. Hosts allow at most four simultaneous sessions.
 
+A machine keeps one unconsumed connection invitation at a time. Another connect request returns HTTP 409 and preserves the existing invitation. Current hosts report their capacity in each heartbeat; when all four slots are occupied, the control plane rejects the next invitation and its viewer receives a host-busy error while answering or polling. Request a new invitation after a session ends. Older hosts that omit the capacity field retain their existing behavior.
+
 Each viewer bridge accepts the first local UDP client and keeps replies bound to that client's address and port. Restart the bridge if the application changes its source port. `--listen-port 0` chooses a free port and prints the actual listening address. An established bridge continues to acknowledge its peer's matching punch requests so a lost final handshake reply can be retried.
 
 Host heartbeats follow a fixed cadence (`--heartbeat-secs`, 2–30 seconds, default 5); requests time out within the cadence or 10 seconds, whichever is shorter. The host reports online only after a successful control-plane acknowledgement. Ctrl+C cancels pending requests and closes all active bridges.
