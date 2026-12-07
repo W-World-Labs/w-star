@@ -54,6 +54,8 @@ TCP tunnels connect to the local service as soon as a public connection arrives,
 
 `star serve` streams file downloads through its existing WebDAV handler. Downloads support byte ranges for resuming, ETags and conditional requests, while retaining the directory listing, password authentication and path confinement.
 
+Browser uploads accept one file per request and replace the destination only after the complete form is valid. Failed or interrupted uploads remove their temporary files and preserve the previous destination. The directory field must be valid UTF-8 and at most 4096 bytes; duplicate file or directory fields are rejected.
+
 Control-plane requests for tunnel creation, connect-token resolution, machine management, status and regions use a 5-second connection timeout and a 10-second total timeout, including response bodies. `status` and `regions` exit with status 1 on HTTP failures or invalid JSON. Optional direct-connection region lookup uses the same deadline and retains its fallback to the configured server.
 
 Applicable commands accept `--server`, `--token`, `--region`, and `--subdomain` before or after the subcommand. Explicit options override environment values; repeating an option uses its last value. For example, `star --server ws://localhost:8443 --token TOKEN http 3000` and `star http 3000 --server ws://localhost:8443 --token TOKEN` use the same connection settings.

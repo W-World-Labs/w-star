@@ -29,7 +29,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::{
     Router,
@@ -408,10 +407,6 @@ async fn dav_handler(State(state): State<Arc<AppState>>, req: Request<Body>) -> 
     Response::from_parts(parts, Body::new(body))
 }
 
-/// Process-local counter for unique upload temp-file names (combined with the
-/// PID) so concurrent uploads never collide.
-static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// `POST /__upload`: stream the file part to a temp file under the root, then
 /// rename it into `resolve_within(root, dir)/<filename>`. Streaming — rather
 /// than buffering the whole upload in RAM — keeps this public endpoint safe for
@@ -424,53 +419,84 @@ async fn upload_handler(
 ) -> Response {
     use tokio::io::AsyncWriteExt as _;
 
-    let mut dir_field = String::new();
+    let mut dir_field = None;
     let mut file_name: Option<String> = None;
     // The file part is streamed to this temp file (under the root → same
     // filesystem as the destination, so the final move is an atomic rename); it
     // is removed on every error path.
-    let mut temp_path: Option<PathBuf> = None;
+    let mut temp_path: Option<tempfile::TempPath> = None;
 
-    while let Ok(Some(mut field)) = multipart.next_field().await {
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
         match field.name() {
             Some("dir") => {
-                dir_field = field.text().await.unwrap_or_default();
+                if dir_field.is_some() {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                let mut bytes = Vec::new();
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if bytes.len() + chunk.len() > 4096 {
+                                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                    }
+                }
+                dir_field = match String::from_utf8(bytes) {
+                    Ok(dir) => Some(dir),
+                    Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                };
             }
             Some("file") => {
+                if temp_path.is_some() {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
                 file_name = field.file_name().map(|s| s.to_string());
-                let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
-                let tmp =
-                    state
-                        .root
-                        .join(format!(".star-upload.{}.{}.part", std::process::id(), seq));
-                let mut f = match tokio::fs::File::create(&tmp).await {
-                    Ok(f) => f,
+                let temp = match tempfile::Builder::new()
+                    .prefix(".star-upload.")
+                    .suffix(".part")
+                    .tempfile_in(&state.root)
+                {
+                    Ok(temp) => temp,
                     Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 };
+                let (file, path) = temp.into_parts();
+                temp_path = Some(path);
+                let mut f = tokio::fs::File::from_std(file);
                 loop {
                     match field.chunk().await {
                         Ok(Some(chunk)) => {
                             if f.write_all(&chunk).await.is_err() {
-                                let _ = tokio::fs::remove_file(&tmp).await;
                                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                             }
                         }
                         Ok(None) => break,
                         Err(_) => {
-                            let _ = tokio::fs::remove_file(&tmp).await;
                             return StatusCode::BAD_REQUEST.into_response();
                         }
                     }
                 }
                 if f.flush().await.is_err() {
-                    let _ = tokio::fs::remove_file(&tmp).await;
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
-                temp_path = Some(tmp);
             }
             _ => {
                 // Drain unknown fields without buffering.
-                while let Ok(Some(_)) = field.chunk().await {}
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                    }
+                }
             }
         }
     }
@@ -479,9 +505,9 @@ async fn upload_handler(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let Some(name) = file_name else {
-        let _ = tokio::fs::remove_file(&tmp).await;
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let dir_field = dir_field.unwrap_or_default();
 
     // The filename must be a single, safe component (no path separators, no `..`).
     let file_basename = Path::new(&name)
@@ -489,7 +515,6 @@ async fn upload_handler(
         .and_then(|s| s.to_str())
         .unwrap_or("");
     if file_basename.is_empty() || file_basename == ".." {
-        let _ = tokio::fs::remove_file(&tmp).await;
         return StatusCode::BAD_REQUEST.into_response();
     }
 
@@ -501,15 +526,13 @@ async fn upload_handler(
         match resolve_within(&state.root, &dir_field) {
             Ok(p) if p.is_dir() => p,
             _ => {
-                let _ = tokio::fs::remove_file(&tmp).await;
                 return StatusCode::FORBIDDEN.into_response();
             }
         }
     };
 
     let dest = dest_dir.join(file_basename);
-    if tokio::fs::rename(&tmp, &dest).await.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
+    if tmp.persist(&dest).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
 
