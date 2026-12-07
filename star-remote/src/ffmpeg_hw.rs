@@ -1,7 +1,9 @@
 //! Hardware encoder detection, ultra-low-latency FFmpeg argument builders
 //! (VideoToolbox / NVENC / QSV / AMF / VAAPI), and Annex-B H.264 access-unit splitter.
 
-use std::process::Command;
+use std::time::Duration;
+
+use tokio::process::Command;
 
 use bytes::{Bytes, BytesMut};
 
@@ -41,32 +43,52 @@ pub struct HardwareCapabilities {
     pub os: &'static str,
     pub ffmpeg_available: bool,
     pub capture_backend: &'static str,
+    /// Encoders listed by this FFmpeg build; GPU and capture access are not tested.
     pub available_encoders: Vec<HwEncoderKind>,
     pub recommended_encoder: Option<HwEncoderKind>,
 }
 
 impl HardwareCapabilities {
-    pub fn detect() -> Self {
+    pub async fn detect() -> anyhow::Result<Self> {
         let os = std::env::consts::OS;
         let capture_backend = match os {
-            "macos" => "avfoundation (ScreenCaptureKit / CoreGraphics)",
-            "windows" => "ddagrab (DXGI Desktop Duplication) / gdigrab",
-            "linux" => "kmsgrab / pipewire / x11grab",
-            _ => "synthetic",
+            "macos" => "avfoundation",
+            "windows" => "gdigrab",
+            "linux" => "x11grab (X11)",
+            _ => "unsupported",
         };
-
-        let output = Command::new("ffmpeg")
+        let unavailable = Self {
+            os,
+            ffmpeg_available: false,
+            capture_backend,
+            available_encoders: Vec::new(),
+            recommended_encoder: None,
+        };
+        let mut command = Command::new("ffmpeg");
+        command
             .args(["-hide_banner", "-encoders"])
-            .output();
-
-        let Ok(out) = output else {
-            return Self {
-                os,
-                ffmpeg_available: false,
-                capture_backend,
-                available_encoders: Vec::new(),
-                recommended_encoder: None,
-            };
+            .kill_on_drop(true);
+        let output = tokio::select! {
+            output = tokio::time::timeout(Duration::from_secs(3), command.output()) => output,
+            signal = tokio::signal::ctrl_c() => {
+                signal?;
+                anyhow::bail!("FFmpeg capability probe cancelled");
+            }
+        };
+        let out = match output {
+            Ok(Ok(out)) if out.status.success() => out,
+            Ok(Ok(out)) => {
+                eprintln!("FFmpeg encoder listing failed: {}", out.status);
+                return Ok(unavailable);
+            }
+            Ok(Err(error)) => {
+                eprintln!("FFmpeg encoder listing unavailable: {error}");
+                return Ok(unavailable);
+            }
+            Err(_) => {
+                eprintln!("FFmpeg encoder listing timed out after 3 seconds");
+                return Ok(unavailable);
+            }
         };
 
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -94,17 +116,23 @@ impl HardwareCapabilities {
         let available_encoders: Vec<HwEncoderKind> = probe_order
             .iter()
             .copied()
-            .filter(|enc| stdout.contains(enc.ffmpeg_name()))
+            .filter(|enc| {
+                stdout.lines().any(|line| {
+                    let mut fields = line.split_whitespace();
+                    fields.next().is_some_and(|flags| flags.starts_with('V'))
+                        && fields.next() == Some(enc.ffmpeg_name())
+                })
+            })
             .collect();
         let recommended_encoder = available_encoders.first().copied();
 
-        Self {
+        Ok(Self {
             os,
-            ffmpeg_available: out.status.success(),
+            ffmpeg_available: true,
             capture_backend,
             available_encoders,
             recommended_encoder,
-        }
+        })
     }
 }
 
@@ -117,7 +145,8 @@ pub fn build_capture_encode_args(
     input_spec: Option<&str>,
 ) -> Vec<String> {
     let bitrate_k = (bitrate_bps / 1000).max(500);
-    let gop = (fps * 2).max(30); // 2s GOP; keyframes also triggered on demand
+    let fps = fps.max(1);
+    let gop = fps.saturating_mul(2).max(30); // 2s GOP; keyframes also triggered on demand
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -138,7 +167,7 @@ pub fn build_capture_encode_args(
                 "-capture_cursor".into(),
                 "0".into(), // client-side cursor hides RTT
                 "-i".into(),
-                input_spec.unwrap_or("1:none").into(),
+                input_spec.unwrap_or("Capture screen 0:none").into(),
             ]);
         }
         "windows" => {

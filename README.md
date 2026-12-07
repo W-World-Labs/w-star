@@ -46,6 +46,10 @@ Host heartbeats follow a fixed cadence (`--heartbeat-secs`, 2–30 seconds, defa
 
 `star probe --samples 5` ranks agents using complete HTTP probe responses. Samples include connection setup, server processing and body transfer; a successful sample requires the expected agent ID and a positive acknowledgement. HTTP errors, malformed replies and timeouts count as failed probes. The HTTP tunnel agent selector uses the same checks with two samples per candidate and considers latency, jitter and failures together. Cancelling selection also cancels its outstanding probes.
 
+## Encoder listing and capture command preview
+
+`star-remote probe-hw --show-cmd` lists encoders compiled into FFmpeg and prints a capture command. The listing has a 3-second timeout and supports Ctrl+C; GPU usability and screen-capture permission remain unverified. The host's encoder metadata comes from this listing. On macOS the preview selects `Capture screen 0:none` by name; use `--input` to choose a different [AVFoundation input](https://ffmpeg.org/ffmpeg-devices.html#avfoundation). Command arguments are quoted for a POSIX shell on Unix or PowerShell on Windows.
+
 ## Synthetic media benchmark
 
 Run `star-remote bench --frames 120 --fps 60 --bitrate-mbps 20 --loss-pct 3` to exercise real loopback QUIC, packet pacing, FEC, frame reassembly and recorded input. Supported bitrate is 1–100 Mbps and simulated video packet loss is 0–15%; frames and FPS must be positive. Loss is deterministic, not a model of burst loss or public-network conditions. The input lane is not subjected to this loss simulation.

@@ -31,7 +31,7 @@ pub async fn run_host_daemon(cfg: HostDaemonConfig) -> anyhow::Result<()> {
         "local UDP target port must be nonzero"
     );
     star_tunnel::install_rustls_crypto_provider();
-    let caps = HardwareCapabilities::detect();
+    let caps = HardwareCapabilities::detect().await?;
     let hw_encoder = caps
         .recommended_encoder
         .map(|e| e.ffmpeg_name().to_string());

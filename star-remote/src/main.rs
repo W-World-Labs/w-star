@@ -17,11 +17,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Detect local OS screen capture and hardware video encoder capabilities
+    /// List FFmpeg video encoders and preview a capture command without opening devices
     ProbeHw {
         /// Preview the generated ultra-low-latency FFmpeg command for this host
         #[arg(long)]
         show_cmd: bool,
+        /// Capture input override (e.g. "Capture screen 0:none" on macOS)
+        #[arg(long, requires = "show_cmd")]
+        input: Option<String>,
         #[arg(long, default_value_t = 60)]
         fps: u32,
         #[arg(long, default_value_t = 20)]
@@ -69,17 +72,28 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::ProbeHw {
             show_cmd,
+            input,
             fps,
             bitrate_mbps,
         } => {
-            let caps = HardwareCapabilities::detect();
+            anyhow::ensure!(
+                fps > 0 && bitrate_mbps > 0,
+                "fps and bitrate must be greater than zero"
+            );
+            anyhow::ensure!(
+                input
+                    .as_deref()
+                    .is_none_or(|value| !value.trim().is_empty()),
+                "capture input cannot be empty"
+            );
+            let caps = HardwareCapabilities::detect().await?;
             println!("OS                  : {}", caps.os);
-            println!("Capture Backend     : {}", caps.capture_backend);
+            println!("Capture API Hint    : {}", caps.capture_backend);
             println!("FFmpeg Available    : {}", caps.ffmpeg_available);
             println!(
-                "Encoders Detected   : {}",
+                "Encoders Listed     : {}",
                 if caps.available_encoders.is_empty() {
-                    "none (synthetic fallback)".to_string()
+                    "none".to_string()
                 } else {
                     caps.available_encoders
                         .iter()
@@ -90,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
             );
             if let Some(rec) = caps.recommended_encoder {
                 println!(
-                    "Recommended Encoder : {} (hardware={})",
+                    "Preferred Encoder   : {} (hardware codec={})",
                     rec.ffmpeg_name(),
                     rec.is_hardware()
                 );
@@ -99,12 +113,35 @@ async fn main() -> anyhow::Result<()> {
                         rec,
                         fps,
                         bitrate_mbps.saturating_mul(1_000_000),
-                        None,
+                        input.as_deref(),
                     );
-                    println!("\nZero-latency capture+encode command:");
-                    println!("  ffmpeg {}", args.join(" "));
+                    let command = args
+                        .iter()
+                        .map(|arg| {
+                            #[cfg(windows)]
+                            let escaped = arg.replace('\'', "''");
+                            #[cfg(not(windows))]
+                            let escaped = arg.replace('\'', "'\"'\"'");
+                            format!("'{escaped}'")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let shell = if cfg!(windows) {
+                        "PowerShell"
+                    } else {
+                        "POSIX shell"
+                    };
+                    println!("\nCapture command preview ({shell}):");
+                    println!("  ffmpeg {command}");
                 }
             }
+            println!(
+                "Scope: encoder listing only; GPU usability and screen-capture permissions are unverified."
+            );
+            anyhow::ensure!(
+                !show_cmd || caps.recommended_encoder.is_some(),
+                "no listed encoder is available for a command preview"
+            );
         }
         Commands::Bench {
             fps,
