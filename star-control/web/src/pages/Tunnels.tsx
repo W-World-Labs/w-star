@@ -263,80 +263,84 @@ export default function Tunnels() {
         </Button>
       </div>
 
-      <Table aria-label="My tunnels" className="bg-card rounded-xl">
-        <TableHeader>
-          <TableColumn>SUBDOMAIN</TableColumn>
-          <TableColumn>PUBLIC URL</TableColumn>
-          <TableColumn>PROTOCOL</TableColumn>
-          <TableColumn>REVIEW</TableColumn>
-          <TableColumn>NODE</TableColumn>
-          <TableColumn>CREATED</TableColumn>
-          <TableColumn>ACTIONS</TableColumn>
-        </TableHeader>
-        <TableBody renderEmptyState={() => "No tunnels yet."}>
-          {tunnels.map((t) => (
-            <TableRow key={t.id}>
-              <TableCell>
-                <span className="inline-flex items-center gap-2">
-                  {t.subdomain}
-                  {t.is_temporary ? (
-                    <Chip size="sm" variant="soft" color="warning">
-                      temp
+      <Table className="bg-card rounded-xl">
+        <Table.ScrollContainer>
+          <Table.Content aria-label="My tunnels">
+            <TableHeader>
+              <TableColumn isRowHeader>SUBDOMAIN</TableColumn>
+              <TableColumn>PUBLIC URL</TableColumn>
+              <TableColumn>PROTOCOL</TableColumn>
+              <TableColumn>REVIEW</TableColumn>
+              <TableColumn>NODE</TableColumn>
+              <TableColumn>CREATED</TableColumn>
+              <TableColumn>ACTIONS</TableColumn>
+            </TableHeader>
+            <TableBody renderEmptyState={() => "No tunnels yet."}>
+              {tunnels.map((t) => (
+                <TableRow key={t.id} id={t.id}>
+                  <TableCell>
+                    <span className="inline-flex items-center gap-2">
+                      {t.subdomain}
+                      {t.is_temporary ? (
+                        <Chip size="sm" variant="soft" color="warning">
+                          temp
+                        </Chip>
+                      ) : null}
+                    </span>
+                  </TableCell>
+                  <TableCell>
+                    <a
+                      className="text-accent"
+                      href={t.public_url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {t.public_url}
+                    </a>
+                  </TableCell>
+                  <TableCell>
+                    <Chip size="sm" variant="soft" color="accent">
+                      {t.protocol}
                     </Chip>
-                  ) : null}
-                </span>
-              </TableCell>
-              <TableCell>
-                <a
-                  className="text-accent"
-                  href={t.public_url}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  {t.public_url}
-                </a>
-              </TableCell>
-              <TableCell>
-                <Chip size="sm" variant="soft" color="accent">
-                  {t.protocol}
-                </Chip>
-              </TableCell>
-              <TableCell>
-                <Chip
-                  size="sm"
-                  variant="soft"
-                  color={
-                    t.review_status === "suspended" || t.review_status === "rejected"
-                      ? "danger"
-                      : t.review_status === "manual_review"
-                        ? "warning"
-                        : "success"
-                  }
-                >
-                  {t.review_status.split("_").join(" ")}
-                </Chip>
-              </TableCell>
-              <TableCell>{t.node_id}</TableCell>
-              <TableCell>{ago(t.created_at)}</TableCell>
-              <TableCell>
-                <Button
-                  size="sm"
-                  variant={expandedId === t.id ? "secondary" : "primary"}
-                  onPress={() =>
-                    setExpandedId((prev) => (prev === t.id ? null : t.id))
-                  }
-                  aria-label={
-                    expandedId === t.id
-                      ? "Close quick connect"
-                      : "Open quick connect"
-                  }
-                >
-                  {expandedId === t.id ? "Close" : "Connect"}
-                </Button>
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
+                  </TableCell>
+                  <TableCell>
+                    <Chip
+                      size="sm"
+                      variant="soft"
+                      color={
+                        t.review_status === "suspended" || t.review_status === "rejected"
+                          ? "danger"
+                          : t.review_status === "manual_review"
+                            ? "warning"
+                            : "success"
+                      }
+                    >
+                      {t.review_status.split("_").join(" ")}
+                    </Chip>
+                  </TableCell>
+                  <TableCell>{t.node_id}</TableCell>
+                  <TableCell>{ago(t.created_at)}</TableCell>
+                  <TableCell>
+                    <Button
+                      size="sm"
+                      variant={expandedId === t.id ? "secondary" : "primary"}
+                      onPress={() =>
+                        setExpandedId((prev) => (prev === t.id ? null : t.id))
+                      }
+                      aria-label={
+                        expandedId === t.id
+                          ? "Close quick connect"
+                          : "Open quick connect"
+                      }
+                    >
+                      {expandedId === t.id ? "Close" : "Connect"}
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table.Content>
+        </Table.ScrollContainer>
       </Table>
 
       {/* Quick Connect panel rendered below the table, for the selected tunnel */}
