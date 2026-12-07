@@ -4,6 +4,9 @@
 //! they can attempt direct UDP hole punching while keeping the best Star Agent
 //! warm as a millisecond fallback relay.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -13,7 +16,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use axum_extra::extract::cookie::CookieJar;
-use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{WebState, auth};
@@ -30,6 +32,23 @@ const MAX_P2P_SESSIONS: usize = 4096;
 const P2P_SESSION_TTL: Duration = Duration::from_secs(60);
 const MAX_CANDIDATES_PER_PEER: usize = 16;
 
+pub(crate) fn validate_candidates(candidates: &[PeerCandidate]) -> Result<(), &'static str> {
+    if candidates.len() > MAX_CANDIDATES_PER_PEER {
+        return Err("too many candidates");
+    }
+    for candidate in candidates {
+        let addr = candidate.addr.parse::<SocketAddr>().ok();
+        if !matches!(candidate.kind.as_str(), "host" | "srflx" | "relay")
+            || !addr.is_some_and(|addr| {
+                addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
+            })
+        {
+            return Err("invalid peer candidate");
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 struct P2pSession {
     token_hash: String,
@@ -41,40 +60,42 @@ struct P2pSession {
 /// Bounded in-memory signaling hub owned by `ControlPlane`.
 #[derive(Default)]
 pub struct P2pSignalingHub {
-    sessions: DashMap<String, P2pSession>,
+    sessions: Mutex<HashMap<String, P2pSession>>,
 }
 
 impl P2pSignalingHub {
     pub fn new() -> Self {
-        Self {
-            sessions: DashMap::new(),
-        }
+        Self::default()
     }
 
     pub fn expire_stale(&self) {
         let now = Instant::now();
         self.sessions
+            .lock()
+            .unwrap()
             .retain(|_, s| now.duration_since(s.created_at) < P2P_SESSION_TTL);
     }
 
     pub(crate) fn create_session(
         &self,
         candidates: Vec<PeerCandidate>,
+        responder_candidates: Option<Vec<PeerCandidate>>,
     ) -> Result<(String, String), ()> {
         self.expire_stale();
-        if self.sessions.len() >= MAX_P2P_SESSIONS {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.len() >= MAX_P2P_SESSIONS {
             return Err(());
         }
         let session_id = format!("p2p_{}", uuid::Uuid::new_v4().simple());
         // 32 hex chars = 16-byte session token usable directly for UDP punch auth.
         let session_token = uuid::Uuid::new_v4().simple().to_string();
         let token_hash = crate::agents::sha256_hex(&session_token);
-        self.sessions.insert(
+        sessions.insert(
             session_id.clone(),
             P2pSession {
                 token_hash,
                 initiator_candidates: candidates,
-                responder_candidates: None,
+                responder_candidates,
                 created_at: Instant::now(),
             },
         );
@@ -93,6 +114,9 @@ pub struct CreateP2pSessionRequest {
 #[derive(Debug, Deserialize)]
 pub struct AnswerP2pSessionRequest {
     pub session_token: String,
+    /// A machine host fills the initially vacant offer; ordinary joiners answer it.
+    #[serde(default)]
+    pub initiator: bool,
     #[serde(default)]
     pub candidates: Vec<PeerCandidate>,
 }
@@ -122,15 +146,15 @@ pub async fn create_session(
         Err(status) => return status.into_response(),
     }
 
-    if body.candidates.len() > MAX_CANDIDATES_PER_PEER {
+    if let Err(error) = validate_candidates(&body.candidates) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "too many candidates"})),
+            Json(serde_json::json!({"error": error})),
         )
             .into_response();
     }
 
-    let (session_id, session_token) = match st.cp.p2p.create_session(body.candidates) {
+    let (session_id, session_token) = match st.cp.p2p.create_session(body.candidates, None) {
         Ok(pair) => pair,
         Err(()) => {
             return (
@@ -178,17 +202,18 @@ pub async fn answer_session(
     Path(session_id): Path<String>,
     Json(body): Json<AnswerP2pSessionRequest>,
 ) -> Response {
-    if body.candidates.len() > MAX_CANDIDATES_PER_PEER {
+    if let Err(error) = validate_candidates(&body.candidates) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "too many candidates"})),
+            Json(serde_json::json!({"error": error})),
         )
             .into_response();
     }
 
     st.cp.p2p.expire_stale();
     let presented_hash = crate::agents::sha256_hex(&body.session_token);
-    let Some(mut entry) = st.cp.p2p.sessions.get_mut(&session_id) else {
+    let mut sessions = st.cp.p2p.sessions.lock().unwrap();
+    let Some(entry) = sessions.get_mut(&session_id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "session not found or expired"})),
@@ -203,12 +228,28 @@ pub async fn answer_session(
             .into_response();
     }
 
-    entry.responder_candidates = Some(body.candidates);
-    let initiator_candidates = entry.initiator_candidates.clone();
+    let existing = if body.initiator {
+        Some(&entry.initiator_candidates)
+    } else {
+        entry.responder_candidates.as_ref()
+    };
+    if existing.is_some_and(|old| !old.is_empty() && *old != body.candidates) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "peer candidates already registered"})),
+        )
+            .into_response();
+    }
+    if body.initiator {
+        entry.initiator_candidates = body.candidates;
+    } else {
+        entry.responder_candidates = Some(body.candidates);
+    }
 
     Json(serde_json::json!({
         "session_id": session_id,
-        "initiator_candidates": initiator_candidates,
+        "initiator_candidates": entry.initiator_candidates,
+        "responder_candidates": entry.responder_candidates,
     }))
     .into_response()
 }
@@ -234,7 +275,8 @@ pub async fn get_session(
 
     st.cp.p2p.expire_stale();
     let presented_hash = crate::agents::sha256_hex(token);
-    let Some(entry) = st.cp.p2p.sessions.get(&session_id) else {
+    let sessions = st.cp.p2p.sessions.lock().unwrap();
+    let Some(entry) = sessions.get(&session_id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "session not found or expired"})),

@@ -41,12 +41,8 @@ enum Commands {
     },
     /// Run the authenticated host daemon bound to your W-ID account via a per-machine token
     Host {
-        /// Star control plane URL (e.g. https://star.myfastools.com)
-        #[arg(
-            long,
-            env = "STAR_CONTROL_URL",
-            default_value = "https://star.myfastools.com"
-        )]
+        /// Star control plane URL (e.g. https://http.vg)
+        #[arg(long, env = "STAR_CONTROL_URL", default_value = "https://http.vg")]
         control: String,
         /// Per-machine token minted by `star machines add` or the Web UI
         #[arg(long, env = "STAR_MACHINE_TOKEN")]

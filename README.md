@@ -15,3 +15,15 @@ Stable GitHub Releases contain three Linux x86_64 executables and SHA256SUMS. Th
 A co-located systemd deployment can invoke `star-control self-update` with the supplied timer. The updater uses Python 3.8+, expects root-owned release directories under `/opt/w/apps/star/releases`, and switches the `current` symlink after checking every binary. Configure the two services to use binaries through that link and provide health endpoints on loopback ports 8801 and 8802. The updater checks both running versions and agent registration, and restores the previous release if activation fails. Back up production data separately before a release with a schema change.
 
 For a deployment predating the built-in self-update command, run the identical bundled `star-control/self_update.py` through systemd once to bootstrap the first upgrade. Install `deploy/star-update.service` and `deploy/star-update.timer` and enable the timer for subsequent releases.
+
+## Remote UDP hosts
+
+Sign in with `star login`, then register a host using `star machines add "Office PC"` or the dashboard's Machines page. Save the returned machine token on that host. Build its standalone daemon with `cargo build --manifest-path star-remote/Cargo.toml --release --locked`, then run:
+
+```sh
+star-remote host --machine-token "$STAR_MACHINE_TOKEN" --local-udp-port 9000
+```
+
+On the viewer machine, run `star machines connect <machine-id> --join --listen-port 9000` and point the local UDP application at `127.0.0.1:9000`. The dashboard also provides a short-lived `star p2p join` command. Either peer can arrive first; the host and viewer wait for each other's candidates. Multiple active interfaces are advertised so a VPN's default route does not hide the LAN address. Self-hosted installations should pass the same `--control` URL on both ends.
+
+This forwards one UDP service. The direct bridge uses application-provided encryption; full desktop capture, audio and input integration remains a separate prototype. Automatic relay fallback for this CLI flow is not implemented. An inactive bridge closes after 60 seconds; revoking the machine token stops the host at its next heartbeat. Hosts allow at most four simultaneous sessions.

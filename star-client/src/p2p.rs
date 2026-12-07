@@ -5,11 +5,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use star_proto::{CandidateKind, PeerCandidate};
-use star_tunnel::p2p::{
-    decode_direct_datagram, discover_reflexive_addr, encode_direct_datagram, punch_udp_hole,
-};
-use star_tunnel::{FecDecoder, FecEncoder, LinkMetrics, Pacer};
+use star_proto::PeerCandidate;
+use star_tunnel::LinkMetrics;
+use star_tunnel::p2p::{bridge_direct_udp, gather_candidates, punch_udp_hole};
 use tokio::net::UdpSocket;
 
 #[derive(Debug, Clone)]
@@ -152,11 +150,12 @@ pub async fn run_p2p_host(
     region: Option<&str>,
     opts: P2pBridgeOptions,
 ) -> anyhow::Result<()> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
     let p2p_socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
-    let stun_addrs = resolve_stun_addrs(control_url, opts.stun_override.as_deref()).await;
+    let stun_addrs = resolve_stun_addrs(&http, control_url, opts.stun_override.as_deref()).await;
     let candidates = gather_candidates(&p2p_socket, &stun_addrs).await;
-
-    let http = reqwest::Client::new();
     let create_url = format!("{}/v1/p2p/sessions", control_url.trim_end_matches('/'));
     let resp = http
         .post(&create_url)
@@ -196,32 +195,15 @@ pub async fn run_p2p_host(
     );
     eprintln!();
 
-    // Poll until peer answers (up to 60s).
-    let poll_url = format!(
-        "{}/v1/p2p/sessions/{session_id}",
-        control_url.trim_end_matches('/')
-    );
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let peer_candidates = loop {
-        if Instant::now() >= deadline {
-            anyhow::bail!("timed out waiting for peer to join P2P session");
-        }
-        let poll = http
-            .get(&poll_url)
-            .header("x-p2p-token", &session_token)
-            .send()
-            .await?;
-        if poll.status().is_success() {
-            let body: serde_json::Value = poll.json().await?;
-            if body["answered"].as_bool() == Some(true) {
-                let cands: Vec<PeerCandidate> =
-                    serde_json::from_value(body["responder_candidates"].clone())
-                        .unwrap_or_default();
-                break parse_candidate_addrs(&cands);
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    };
+    let peer_candidates = wait_for_candidates(
+        &http,
+        control_url,
+        &session_id,
+        &session_token,
+        "responder_candidates",
+        serde_json::Value::Null,
+    )
+    .await?;
 
     eprintln!(
         "Peer joined ({} candidate(s)). Starting simultaneous UDP hole punch...",
@@ -251,7 +233,16 @@ pub async fn run_p2p_host(
     let local_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
     let target: SocketAddr = format!("127.0.0.1:{local_udp_port}").parse()?;
     local_socket.connect(target).await?;
-    bridge_direct_udp_connected(local_socket, p2p_socket, peer_addr, token_bytes, opts).await
+    bridge_direct_udp(
+        local_socket,
+        p2p_socket,
+        peer_addr,
+        token_bytes,
+        opts.bitrate_mbps.saturating_mul(1_000_000),
+        opts.fec_enabled,
+    )
+    .await?;
+    Ok(())
 }
 
 /// Client/joiner side of a P2P-accelerated UDP tunnel.
@@ -263,11 +254,12 @@ pub async fn run_p2p_join(
     opts: P2pBridgeOptions,
 ) -> anyhow::Result<()> {
     let token_bytes = parse_session_token_16(session_token)?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
     let p2p_socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
-    let stun_addrs = resolve_stun_addrs(control_url, opts.stun_override.as_deref()).await;
+    let stun_addrs = resolve_stun_addrs(&http, control_url, opts.stun_override.as_deref()).await;
     let candidates = gather_candidates(&p2p_socket, &stun_addrs).await;
-
-    let http = reqwest::Client::new();
     let answer_url = format!(
         "{}/v1/p2p/sessions/{session_id}/answer",
         control_url.trim_end_matches('/')
@@ -288,9 +280,15 @@ pub async fn run_p2p_join(
         );
     }
     let answered: serde_json::Value = resp.json().await?;
-    let host_cands: Vec<PeerCandidate> =
-        serde_json::from_value(answered["initiator_candidates"].clone()).unwrap_or_default();
-    let host_addrs = parse_candidate_addrs(&host_cands);
+    let host_addrs = wait_for_candidates(
+        &http,
+        control_url,
+        session_id,
+        session_token,
+        "initiator_candidates",
+        answered,
+    )
+    .await?;
 
     eprintln!(
         "Starting simultaneous UDP hole punch against {} host candidate(s)...",
@@ -308,128 +306,30 @@ pub async fn run_p2p_join(
     eprintln!(
         "Direct P2P path established with {peer_addr}! Point your client to 127.0.0.1:{listen_port}"
     );
-    bridge_direct_udp_listener(local_listen, p2p_socket, peer_addr, token_bytes, opts).await
-}
-
-async fn bridge_direct_udp_connected(
-    local: Arc<UdpSocket>,
-    p2p: Arc<UdpSocket>,
-    peer: SocketAddr,
-    token: [u8; 16],
-    opts: P2pBridgeOptions,
-) -> anyhow::Result<()> {
-    let local_tx = local.clone();
-    let p2p_rx = p2p.clone();
-    let fec_on = opts.fec_enabled;
-    let target_bps = opts.bitrate_mbps.saturating_mul(1_000_000);
-
-    let outbound = tokio::spawn(async move {
-        let mut buf = vec![0u8; 65_535];
-        let mut fec = FecEncoder::new(if fec_on { Some(5) } else { None });
-        let mut pacer = Pacer::new(target_bps);
-        loop {
-            let Ok(n) = local.recv(&mut buf).await else {
-                break;
-            };
-            let pkts = match fec.encode(&buf[..n]) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            for pkt in pkts {
-                pacer.pace(pkt.len()).await;
-                let wire = encode_direct_datagram(&token, &pkt);
-                let _ = p2p.send_to(&wire, peer).await;
-            }
-        }
-    });
-
-    let inbound = tokio::spawn(async move {
-        let mut buf = vec![0u8; 65_535];
-        let mut dec = FecDecoder::new();
-        loop {
-            let Ok((n, _)) = p2p_rx.recv_from(&mut buf).await else {
-                break;
-            };
-            let Some(payload) = decode_direct_datagram(&buf[..n], &token) else {
-                continue;
-            };
-            if let Ok(frames) = dec.decode(&payload) {
-                for frame in frames {
-                    let _ = local_tx.send(&frame).await;
-                }
-            }
-        }
-    });
-
-    let _ = tokio::join!(outbound, inbound);
+    bridge_direct_udp(
+        local_listen,
+        p2p_socket,
+        peer_addr,
+        token_bytes,
+        opts.bitrate_mbps.saturating_mul(1_000_000),
+        opts.fec_enabled,
+    )
+    .await?;
     Ok(())
 }
 
-async fn bridge_direct_udp_listener(
-    local_listen: Arc<UdpSocket>,
-    p2p: Arc<UdpSocket>,
-    peer: SocketAddr,
-    token: [u8; 16],
-    opts: P2pBridgeOptions,
-) -> anyhow::Result<()> {
-    let last_local_caller = Arc::new(tokio::sync::RwLock::new(None::<SocketAddr>));
-    let caller_tx = last_local_caller.clone();
-    let local_rx = local_listen.clone();
-    let p2p_rx = p2p.clone();
-    let fec_on = opts.fec_enabled;
-    let target_bps = opts.bitrate_mbps.saturating_mul(1_000_000);
-
-    let outbound = tokio::spawn(async move {
-        let mut buf = vec![0u8; 65_535];
-        let mut fec = FecEncoder::new(if fec_on { Some(5) } else { None });
-        let mut pacer = Pacer::new(target_bps);
-        loop {
-            let Ok((n, src)) = local_rx.recv_from(&mut buf).await else {
-                break;
-            };
-            *last_local_caller.write().await = Some(src);
-            let pkts = match fec.encode(&buf[..n]) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            for pkt in pkts {
-                pacer.pace(pkt.len()).await;
-                let wire = encode_direct_datagram(&token, &pkt);
-                let _ = p2p.send_to(&wire, peer).await;
-            }
-        }
-    });
-
-    let inbound = tokio::spawn(async move {
-        let mut buf = vec![0u8; 65_535];
-        let mut dec = FecDecoder::new();
-        loop {
-            let Ok((n, _)) = p2p_rx.recv_from(&mut buf).await else {
-                break;
-            };
-            let Some(payload) = decode_direct_datagram(&buf[..n], &token) else {
-                continue;
-            };
-            if let Ok(frames) = dec.decode(&payload)
-                && let Some(target) = *caller_tx.read().await
-            {
-                for frame in frames {
-                    let _ = local_listen.send_to(&frame, target).await;
-                }
-            }
-        }
-    });
-
-    let _ = tokio::join!(outbound, inbound);
-    Ok(())
-}
-
-async fn resolve_stun_addrs(control_url: &str, override_stun: Option<&str>) -> Vec<SocketAddr> {
+async fn resolve_stun_addrs(
+    http: &reqwest::Client,
+    control_url: &str,
+    override_stun: Option<&str>,
+) -> Vec<SocketAddr> {
     let mut raw = Vec::new();
     if let Some(s) = override_stun {
         raw.push(s.to_string());
-    } else if let Ok(resp) =
-        reqwest::get(format!("{}/v1/regions", control_url.trim_end_matches('/'))).await
+    } else if let Ok(resp) = http
+        .get(format!("{}/v1/regions", control_url.trim_end_matches('/')))
+        .send()
+        .await
         && let Ok(body) = resp.json::<serde_json::Value>().await
         && let Some(regions) = body["regions"].as_array()
     {
@@ -441,13 +341,14 @@ async fn resolve_stun_addrs(control_url: &str, override_stun: Option<&str>) -> V
     }
 
     let mut out = Vec::new();
-    for entry in raw {
+    for entry in raw.into_iter().take(2) {
         let authority = entry
             .strip_prefix("udp://")
             .or_else(|| entry.strip_prefix("stun://"))
             .unwrap_or(&entry);
-        if let Ok(mut resolved) = tokio::net::lookup_host(authority).await
-            && let Some(addr) = resolved.next()
+        if let Ok(Ok(mut resolved)) =
+            tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host(authority)).await
+            && let Some(addr) = resolved.find(SocketAddr::is_ipv4)
         {
             out.push(addr);
         }
@@ -455,31 +356,40 @@ async fn resolve_stun_addrs(control_url: &str, override_stun: Option<&str>) -> V
     out
 }
 
-async fn gather_candidates(socket: &UdpSocket, stun_addrs: &[SocketAddr]) -> Vec<PeerCandidate> {
-    let mut cands = Vec::new();
-    if let Ok(local) = socket.local_addr() {
-        cands.push(PeerCandidate {
-            addr: local.to_string(),
-            kind: CandidateKind::Host,
-            priority: 100,
-        });
-    }
-    for &stun in stun_addrs.iter().take(2) {
-        let mut nonce = [0u8; 15];
-        let ts = star_tunnel::metrics::now_millis().to_be_bytes();
-        nonce[..8].copy_from_slice(&ts);
-        if let Ok(reflexive) =
-            discover_reflexive_addr(socket, stun, nonce, Duration::from_secs(2)).await
-        {
-            cands.push(PeerCandidate {
-                addr: reflexive.to_string(),
-                kind: CandidateKind::Srflx,
-                priority: 200,
-            });
-            break;
+async fn wait_for_candidates(
+    http: &reqwest::Client,
+    control_url: &str,
+    session_id: &str,
+    session_token: &str,
+    field: &str,
+    mut body: serde_json::Value,
+) -> anyhow::Result<Vec<SocketAddr>> {
+    let url = format!(
+        "{}/v1/p2p/sessions/{session_id}",
+        control_url.trim_end_matches('/')
+    );
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(candidates) = body.get(field).filter(|value| !value.is_null()) {
+                let candidates: Vec<PeerCandidate> = serde_json::from_value(candidates.clone())?;
+                let addresses = parse_candidate_addrs(&candidates);
+                if !addresses.is_empty() {
+                    return Ok(addresses);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            body = http
+                .get(&url)
+                .header("x-p2p-token", session_token)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
         }
-    }
-    cands
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for peer candidates"))?
 }
 
 fn parse_candidate_addrs(cands: &[PeerCandidate]) -> Vec<SocketAddr> {

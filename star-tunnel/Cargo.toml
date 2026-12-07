@@ -12,6 +12,7 @@ tokio = { workspace = true }
 bytes = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+if-addrs = "0.15.0"
 quinn = { workspace = true }
 kcp-tokio = { workspace = true }
 tokio-rustls = { workspace = true }

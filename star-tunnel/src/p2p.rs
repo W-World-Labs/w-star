@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
+use star_proto::{CandidateKind, PeerCandidate};
 use tokio::net::UdpSocket;
 
 use crate::datagram::send_udp_payload;
-use crate::{LinkMetrics, MuxStreamWriter, TunnelError};
+use crate::{FecDecoder, FecEncoder, LinkMetrics, MuxStreamWriter, Pacer, TunnelError};
 
 const STUN_MAGIC: &[u8; 8] = b"STARSTUN";
 const STUN_REQ: u8 = 0x01;
@@ -89,8 +90,10 @@ pub async fn discover_reflexive_addr(
         }
         let step = remaining.min(Duration::from_millis(200));
         match tokio::time::timeout(step, local_socket.recv_from(&mut buf)).await {
-            Ok(Ok((len, _))) => {
-                if let Some(addr) = parse_stun_response(&buf[..len], &nonce) {
+            Ok(Ok((len, peer))) => {
+                if peer == reflector
+                    && let Some(addr) = parse_stun_response(&buf[..len], &nonce)
+                {
                     return Ok(addr);
                 }
             }
@@ -115,12 +118,12 @@ fn parse_stun_response(buf: &[u8], expected_nonce: &[u8; STUN_NONCE_LEN]) -> Opt
     let family = buf[STUN_REQ_LEN];
     let rest = &buf[STUN_REQ_LEN + 1..];
     match family {
-        4 if rest.len() >= 6 => {
+        4 if rest.len() == 6 => {
             let ip = Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3]);
             let port = u16::from_be_bytes([rest[4], rest[5]]);
             Some(SocketAddr::new(IpAddr::V4(ip), port))
         }
-        6 if rest.len() >= 18 => {
+        6 if rest.len() == 18 => {
             let octets: [u8; 16] = rest[..16].try_into().ok()?;
             let port = u16::from_be_bytes([rest[16], rest[17]]);
             Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
@@ -129,8 +132,72 @@ fn parse_stun_response(buf: &[u8], expected_nonce: &[u8; STUN_NONCE_LEN]) -> Opt
     }
 }
 
+/// Gather usable addresses for this socket, preserving its NAT mapping and port.
+pub async fn gather_candidates(
+    socket: &UdpSocket,
+    reflectors: &[SocketAddr],
+) -> Vec<PeerCandidate> {
+    let mut candidates = Vec::new();
+    let Ok(local) = socket.local_addr() else {
+        return candidates;
+    };
+    let mut addresses = Vec::new();
+    if local.ip().is_unspecified() {
+        if let Ok(interfaces) = if_addrs::get_if_addrs() {
+            for interface in interfaces {
+                let ip = interface.ip();
+                if interface.is_oper_up()
+                    && !interface.is_loopback()
+                    && ip.is_ipv4() == local.is_ipv4()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
+                {
+                    let addr = SocketAddr::new(ip, local.port());
+                    if !addresses.contains(&addr) {
+                        addresses.push(addr);
+                    }
+                }
+            }
+        }
+    } else {
+        addresses.push(local);
+    }
+    // Leave a slot for the public reflected address within the 16-candidate limit.
+    candidates.extend(addresses.into_iter().take(15).map(|addr| PeerCandidate {
+        addr: addr.to_string(),
+        kind: CandidateKind::Host,
+        priority: 100,
+    }));
+    crate::install_rustls_crypto_provider();
+    let Some(provider) = tokio_rustls::rustls::crypto::CryptoProvider::get_default() else {
+        return candidates;
+    };
+    for &reflector in reflectors
+        .iter()
+        .filter(|addr| addr.is_ipv4() == local.is_ipv4())
+        .take(2)
+    {
+        let mut nonce = [0u8; STUN_NONCE_LEN];
+        if provider.secure_random.fill(&mut nonce).is_err() {
+            continue;
+        }
+        if let Ok(addr) =
+            discover_reflexive_addr(socket, reflector, nonce, Duration::from_secs(2)).await
+        {
+            candidates.push(PeerCandidate {
+                addr: addr.to_string(),
+                kind: CandidateKind::Srflx,
+                priority: 200,
+            });
+            break;
+        }
+    }
+    candidates
+}
+
 /// Perform simultaneous bidirectional UDP hole punching against peer candidates.
-/// Returns the verified reachable peer `SocketAddr` once a signed SYN/ACK completes.
+/// Returns the reachable peer `SocketAddr` after a token-matched SYN/ACK exchange.
 pub async fn punch_udp_hole(
     local_socket: &UdpSocket,
     candidates: &[SocketAddr],
@@ -211,6 +278,73 @@ pub fn decode_direct_datagram(raw: &[u8], expected_token: &[u8; PUNCH_TOKEN_LEN]
         return None;
     }
     Some(Bytes::copy_from_slice(&raw[DATA_HEADER_LEN..]))
+}
+
+/// Bridge a connected local UDP service or a local listener to a punched peer.
+/// Both directions stop together on error, cancellation, or 60 seconds of inactivity.
+pub async fn bridge_direct_udp(
+    local: Arc<UdpSocket>,
+    p2p: Arc<UdpSocket>,
+    peer: SocketAddr,
+    token: [u8; PUNCH_TOKEN_LEN],
+    bitrate_bps: u64,
+    fec_enabled: bool,
+) -> Result<(), TunnelError> {
+    let connected_peer = local.peer_addr().ok();
+    let caller = std::sync::Mutex::new(connected_peer);
+    let activity = tokio::sync::Notify::new();
+    let outbound = async {
+        let mut buf = vec![0u8; 65_535];
+        let mut fec = FecEncoder::new(if fec_enabled { Some(5) } else { None });
+        let mut pacer = Pacer::new(bitrate_bps);
+        loop {
+            let (n, source) = local.recv_from(&mut buf).await?;
+            *caller.lock().unwrap() = Some(source);
+            activity.notify_one();
+            for packet in fec.encode(&buf[..n])? {
+                let wire = encode_direct_datagram(&token, &packet);
+                pacer.pace(wire.len()).await;
+                p2p.send_to(&wire, peer).await?;
+            }
+        }
+    };
+    let inbound = async {
+        let mut buf = vec![0u8; 65_535];
+        let mut fec = FecDecoder::new();
+        loop {
+            let (n, source) = p2p.recv_from(&mut buf).await?;
+            if source != peer {
+                continue;
+            }
+            let Some(payload) = decode_direct_datagram(&buf[..n], &token) else {
+                continue;
+            };
+            if let Ok(frames) = fec.decode(&payload) {
+                activity.notify_one();
+                let target = *caller.lock().unwrap();
+                if let Some(target) = target {
+                    for frame in frames {
+                        if connected_peer.is_some() {
+                            local.send(&frame).await?;
+                        } else {
+                            local.send_to(&frame, target).await?;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let idle = async {
+        while tokio::time::timeout(Duration::from_secs(60), activity.notified())
+            .await
+            .is_ok()
+        {}
+    };
+    tokio::select! {
+        result = outbound => result,
+        result = inbound => result,
+        () = idle => Err(TunnelError::Transport("P2P UDP bridge idle timeout".into())),
+    }
 }
 
 struct DirectChannel {

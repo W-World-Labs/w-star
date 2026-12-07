@@ -39,7 +39,7 @@ export default function Machines() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const origin =
-    typeof window !== "undefined" ? window.location.origin : "https://star.myfastools.com";
+    typeof window !== "undefined" ? window.location.origin : "https://http.vg";
 
   const load = useCallback(async () => {
     try {

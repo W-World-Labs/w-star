@@ -253,6 +253,13 @@ pub async fn connect_machine(
         Err(status) => return status.into_response(),
     };
     let req = body.map(|Json(b)| b).unwrap_or_default();
+    if let Err(error) = crate::p2p::validate_candidates(&req.candidates) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": error})),
+        )
+            .into_response();
+    }
 
     let machine = match st.db.find_machine_by_owner(&id, uid).await {
         Ok(Some(m)) => m,
@@ -266,16 +273,20 @@ pub async fn connect_machine(
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response(),
     };
 
-    let (session_id, session_token) = match st.cp.p2p.create_session(req.candidates) {
-        Ok(pair) => pair,
-        Err(()) => {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({"error": "p2p signaling capacity reached"})),
-            )
-                .into_response();
-        }
-    };
+    // The remote machine is the host/initiator. The owner's viewer supplies
+    // responder candidates now, or later through `star p2p join`.
+    let responder_candidates = (!req.candidates.is_empty()).then_some(req.candidates);
+    let (session_id, session_token) =
+        match st.cp.p2p.create_session(Vec::new(), responder_candidates) {
+            Ok(pair) => pair,
+            Err(()) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({"error": "p2p signaling capacity reached"})),
+                )
+                    .into_response();
+            }
+        };
 
     let stun_servers: Vec<String> = st
         .cp
@@ -372,12 +383,22 @@ pub async fn machine_heartbeat(
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response(),
     };
 
+    if let Some(candidates) = &body.candidates
+        && let Err(error) = crate::p2p::validate_candidates(candidates)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": error})),
+        )
+            .into_response();
+    }
+
     let candidates_json = body
         .candidates
         .as_ref()
         .and_then(|c| serde_json::to_string(c).ok());
     let now = auth::now_secs_pub();
-    let _ = st
+    if st
         .db
         .touch_machine_heartbeat(
             &machine.id,
@@ -390,7 +411,11 @@ pub async fn machine_heartbeat(
             candidates_json.as_deref(),
             now,
         )
-        .await;
+        .await
+        .is_err()
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+    }
 
     let pending_connect = st.cp.take_machine_connect(&machine.id);
     Json(serde_json::json!({
