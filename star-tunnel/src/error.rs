@@ -5,6 +5,9 @@ pub enum TunnelError {
     #[error("connection closed")]
     ConnectionClosed,
 
+    #[error("stream reset by peer or congestion")]
+    StreamReset,
+
     #[error("stream {0} not found")]
     StreamNotFound(u32),
 

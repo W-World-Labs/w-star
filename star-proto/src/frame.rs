@@ -171,6 +171,13 @@ impl Frame {
         }
     }
 
+    /// Reset both directions of a stream after rejection or failure.
+    pub fn reset(stream_id: u32) -> Self {
+        let mut frame = Self::close(stream_id);
+        frame.header.flags = FrameFlags::RST;
+        frame
+    }
+
     pub fn close(stream_id: u32) -> Self {
         Self {
             header: FrameHeader {

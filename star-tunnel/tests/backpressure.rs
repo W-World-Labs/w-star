@@ -39,7 +39,11 @@ async fn slow_reader_on_one_stream_does_not_freeze_others() {
         let mut s = server.accept_stream().await.unwrap();
         let mut buf = [0u8; 64];
         loop {
-            let n = s.read(&mut buf).await.unwrap();
+            let n = match s.read(&mut buf).await {
+                Ok(n) => n,
+                Err(star_tunnel::TunnelError::StreamReset) => 0,
+                Err(error) => panic!("unexpected stream error: {error}"),
+            };
             if &buf[..n] == b"ping-B" {
                 return true;
             }

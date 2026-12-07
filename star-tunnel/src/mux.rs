@@ -1,9 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 use bytes::Bytes;
 use star_proto::{ControlMessage, FRAME_HEADER_LEN, Frame, FrameFlags, FrameType};
@@ -17,6 +17,8 @@ const STREAM_BUFFER_SIZE: usize = 64;
 const OUTBOUND_BUFFER_SIZE: usize = 128;
 const PRIORITY_BUFFER_SIZE: usize = 64;
 const DATAGRAM_QUEUE_SIZE: usize = 64;
+// Consecutive retired IDs coalesce; bound fragmented/malicious ID histories.
+const MAX_RETIRED_STREAM_RANGES: usize = 4096;
 
 /// Bounded drop-oldest FIFO queue for unreliable real-time datagrams.
 /// Prevents bufferbloat by evicting stale packets instead of stalling senders.
@@ -108,6 +110,12 @@ struct OutboundRouter {
 }
 
 impl OutboundRouter {
+    fn reset_stream(&self, stream_id: u32) -> Result<(), TunnelError> {
+        self.priority_tx
+            .try_send(Frame::reset(stream_id))
+            .map_err(|_| TunnelError::ConnectionClosed)
+    }
+
     async fn send_priority(&self, frame: Frame) -> Result<(), TunnelError> {
         self.priority_tx
             .send(frame)
@@ -135,9 +143,29 @@ impl OutboundRouter {
     }
 }
 
+async fn stream_io<T>(
+    reset: &watch::Receiver<bool>,
+    operation: impl std::future::Future<Output = Result<T, TunnelError>>,
+) -> Result<T, TunnelError> {
+    let mut reset = reset.clone();
+    tokio::select! {
+        biased;
+        _ = async {
+            if reset.wait_for(|reset| *reset).await.is_err() {
+                // A normal FIN drops the sender but still permits replies.
+                std::future::pending::<()>().await;
+            }
+        } => Err(TunnelError::StreamReset),
+        result = operation => result,
+    }
+}
+
 /// A logical bidirectional byte & datagram stream within a multiplexed tunnel.
+/// Congestion/rejection resets fail pending I/O with `TunnelError::StreamReset`;
+/// a normal FIN only ends the receive direction and still permits replies.
 pub struct MuxStream {
     pub stream_id: u32,
+    reset: watch::Receiver<bool>,
     rx: mpsc::Receiver<Bytes>,
     dgram_rx: Arc<DatagramQueue<Bytes>>,
     outbound: OutboundRouter,
@@ -147,6 +175,9 @@ pub struct MuxStream {
 
 impl MuxStream {
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TunnelError> {
+        if *self.reset.borrow() {
+            return Err(TunnelError::StreamReset);
+        }
         if self.closed {
             return Ok(0);
         }
@@ -158,7 +189,7 @@ impl MuxStream {
             return Ok(n);
         }
 
-        match self.rx.recv().await {
+        match stream_io(&self.reset, async { Ok(self.rx.recv().await) }).await? {
             Some(data) if data.is_empty() => {
                 self.closed = true;
                 Ok(0)
@@ -179,30 +210,33 @@ impl MuxStream {
     }
 
     pub async fn recv_datagram(&mut self) -> Result<Option<Bytes>, TunnelError> {
-        Ok(self.dgram_rx.pop_async().await)
+        stream_io(&self.reset, async { Ok(self.dgram_rx.pop_async().await) }).await
     }
 
     pub async fn write(&self, data: &[u8]) -> Result<(), TunnelError> {
         let frame = Frame::new_data(self.stream_id, Bytes::copy_from_slice(data))
             .map_err(TunnelError::Protocol)?;
-        self.outbound.send_normal(frame).await
+        stream_io(&self.reset, self.outbound.send_normal(frame)).await
     }
 
     pub async fn write_bytes(&self, data: Bytes) -> Result<(), TunnelError> {
         let frame = Frame::new_data(self.stream_id, data).map_err(TunnelError::Protocol)?;
-        self.outbound.send_normal(frame).await
+        stream_io(&self.reset, self.outbound.send_normal(frame)).await
     }
 
     /// Write a reliable payload on the high-priority lane (jumps ahead of bulk data).
     pub async fn write_priority(&self, data: &[u8]) -> Result<(), TunnelError> {
         let frame = Frame::new_priority_data(self.stream_id, Bytes::copy_from_slice(data))
             .map_err(TunnelError::Protocol)?;
-        self.outbound.send_priority(frame).await
+        stream_io(&self.reset, self.outbound.send_priority(frame)).await
     }
 
     /// Send an unreliable real-time datagram (drop-oldest on congestion, native QUIC DATAGRAM when available).
     pub fn send_datagram(&self, data: Bytes) -> Result<(), TunnelError> {
         let frame = Frame::new_datagram(self.stream_id, data).map_err(TunnelError::Protocol)?;
+        if *self.reset.borrow() {
+            return Err(TunnelError::StreamReset);
+        }
         self.outbound.send_datagram(frame)
     }
 
@@ -210,12 +244,12 @@ impl MuxStream {
     pub async fn send_priority_datagram(&self, data: Bytes) -> Result<(), TunnelError> {
         let frame =
             Frame::new_priority_datagram(self.stream_id, data).map_err(TunnelError::Protocol)?;
-        self.outbound.send_priority(frame).await
+        stream_io(&self.reset, self.outbound.send_priority(frame)).await
     }
 
     pub async fn shutdown(&self) -> Result<(), TunnelError> {
         let frame = Frame::close(self.stream_id);
-        self.outbound.send_normal(frame).await
+        stream_io(&self.reset, self.outbound.send_normal(frame)).await
     }
 
     pub fn stream_id(&self) -> u32 {
@@ -280,6 +314,7 @@ impl MuxStream {
     pub fn split(self) -> (MuxStreamReader, MuxStreamWriter) {
         (
             MuxStreamReader {
+                reset: self.reset.clone(),
                 rx: self.rx,
                 dgram_rx: self.dgram_rx,
                 partial: self.partial,
@@ -288,6 +323,7 @@ impl MuxStream {
             },
             MuxStreamWriter {
                 stream_id: self.stream_id,
+                reset: self.reset,
                 outbound: self.outbound,
             },
         )
@@ -296,6 +332,7 @@ impl MuxStream {
 
 /// Read half of a MuxStream.
 pub struct MuxStreamReader {
+    reset: watch::Receiver<bool>,
     rx: mpsc::Receiver<Bytes>,
     dgram_rx: Arc<DatagramQueue<Bytes>>,
     partial: Bytes,
@@ -305,6 +342,9 @@ pub struct MuxStreamReader {
 
 impl MuxStreamReader {
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TunnelError> {
+        if *self.reset.borrow() {
+            return Err(TunnelError::StreamReset);
+        }
         if self.closed {
             return Ok(0);
         }
@@ -314,7 +354,7 @@ impl MuxStreamReader {
             self.partial = self.partial.slice(n..);
             return Ok(n);
         }
-        match self.rx.recv().await {
+        match stream_io(&self.reset, async { Ok(self.rx.recv().await) }).await? {
             Some(data) if data.is_empty() => {
                 self.closed = true;
                 Ok(0)
@@ -335,7 +375,7 @@ impl MuxStreamReader {
     }
 
     pub async fn recv_datagram(&mut self) -> Result<Option<Bytes>, TunnelError> {
-        Ok(self.dgram_rx.pop_async().await)
+        stream_io(&self.reset, async { Ok(self.dgram_rx.pop_async().await) }).await
     }
 
     /// Cancel-safe receive of either an unreliable datagram or a 2-byte length-prefixed
@@ -352,11 +392,14 @@ impl MuxStreamReader {
             *partial = Bytes::new();
         }
 
-        tokio::select! {
-            biased;
-            dgram = dgram_rx.pop_async() => Ok(dgram),
-            framed = recv_length_prefixed(rx, framed_buf, closed, max_len) => framed,
-        }
+        stream_io(&self.reset, async {
+            tokio::select! {
+                biased;
+                dgram = dgram_rx.pop_async() => Ok(dgram),
+                framed = recv_length_prefixed(rx, framed_buf, closed, max_len) => framed,
+            }
+        })
+        .await
     }
 }
 
@@ -412,6 +455,7 @@ async fn recv_length_prefixed(
 #[derive(Clone)]
 pub struct MuxStreamWriter {
     stream_id: u32,
+    reset: watch::Receiver<bool>,
     outbound: OutboundRouter,
 }
 
@@ -419,24 +463,27 @@ impl MuxStreamWriter {
     pub async fn write(&self, data: &[u8]) -> Result<(), TunnelError> {
         let frame = Frame::new_data(self.stream_id, Bytes::copy_from_slice(data))
             .map_err(TunnelError::Protocol)?;
-        self.outbound.send_normal(frame).await
+        stream_io(&self.reset, self.outbound.send_normal(frame)).await
     }
 
     pub async fn write_priority(&self, data: &[u8]) -> Result<(), TunnelError> {
         let frame = Frame::new_priority_data(self.stream_id, Bytes::copy_from_slice(data))
             .map_err(TunnelError::Protocol)?;
-        self.outbound.send_priority(frame).await
+        stream_io(&self.reset, self.outbound.send_priority(frame)).await
     }
 
     pub fn send_datagram(&self, data: Bytes) -> Result<(), TunnelError> {
         let frame = Frame::new_datagram(self.stream_id, data).map_err(TunnelError::Protocol)?;
+        if *self.reset.borrow() {
+            return Err(TunnelError::StreamReset);
+        }
         self.outbound.send_datagram(frame)
     }
 
     pub async fn send_priority_datagram(&self, data: Bytes) -> Result<(), TunnelError> {
         let frame =
             Frame::new_priority_datagram(self.stream_id, data).map_err(TunnelError::Protocol)?;
-        self.outbound.send_priority(frame).await
+        stream_io(&self.reset, self.outbound.send_priority(frame)).await
     }
 
     pub fn supports_unreliable_datagrams(&self) -> bool {
@@ -449,21 +496,60 @@ impl MuxStreamWriter {
 
     pub async fn shutdown(&self) -> Result<(), TunnelError> {
         let frame = Frame::close(self.stream_id);
-        self.outbound.send_normal(frame).await
+        stream_io(&self.reset, self.outbound.send_normal(frame)).await
     }
 }
 
 #[derive(Clone)]
 struct StreamEntry {
+    reset: watch::Sender<bool>,
     data_tx: mpsc::Sender<Bytes>,
     dgram_q: Arc<DatagramQueue<Bytes>>,
 }
 
 struct MuxState {
     streams: HashMap<u32, StreamEntry>,
+    retired: [BTreeMap<u32, u32>; 2],
     next_client_stream_id: u32,
     next_server_stream_id: u32,
     max_streams: usize,
+}
+
+impl MuxState {
+    fn is_retired(&self, stream_id: u32) -> bool {
+        let id = stream_id / 2;
+        self.retired[(stream_id % 2) as usize]
+            .range(..=id)
+            .next_back()
+            .is_some_and(|(_, end)| id <= *end)
+    }
+
+    fn retire(&mut self, stream_id: u32) -> Result<(), TunnelError> {
+        let id = stream_id / 2;
+        let ranges = &mut self.retired[(stream_id % 2) as usize];
+        let mut start = id;
+        let mut end = id;
+        if let Some((&previous_start, &previous_end)) = ranges.range(..=id).next_back() {
+            if id <= previous_end {
+                return Ok(());
+            }
+            if previous_end + 1 == id {
+                start = previous_start;
+                ranges.remove(&previous_start);
+            }
+        }
+        if let Some((&next_start, &next_end)) = ranges.range(id..).next()
+            && next_start == id + 1
+        {
+            end = next_end;
+            ranges.remove(&next_start);
+        }
+        ranges.insert(start, end);
+        if self.retired.iter().map(BTreeMap::len).sum::<usize>() > MAX_RETIRED_STREAM_RANGES {
+            return Err(TunnelError::ConnectionClosed);
+        }
+        Ok(())
+    }
 }
 
 /// Multiplexer manages multiple logical streams and unreliable datagrams over a
@@ -517,6 +603,7 @@ impl Multiplexer {
 
         let state = Arc::new(Mutex::new(MuxState {
             streams: HashMap::new(),
+            retired: Default::default(),
             next_client_stream_id: 1,
             next_server_stream_id: 2,
             max_streams,
@@ -568,11 +655,17 @@ impl Multiplexer {
             id
         };
 
+        if stream_id == 0 || state.is_retired(stream_id) || state.streams.contains_key(&stream_id) {
+            self.shutdown.notify_one();
+            return Err(TunnelError::ConnectionClosed);
+        }
+        let (reset_tx, reset_rx) = watch::channel(false);
         let (data_tx, data_rx) = mpsc::channel(STREAM_BUFFER_SIZE);
         let dgram_q = DatagramQueue::new(DATAGRAM_QUEUE_SIZE);
         state.streams.insert(
             stream_id,
             StreamEntry {
+                reset: reset_tx,
                 data_tx,
                 dgram_q: dgram_q.clone(),
             },
@@ -580,6 +673,7 @@ impl Multiplexer {
 
         Ok(MuxStream {
             stream_id,
+            reset: reset_rx,
             rx: data_rx,
             dgram_rx: dgram_q,
             outbound: self.outbound.clone(),
@@ -851,32 +945,44 @@ async fn inbound_stream_entry(
     outbound: &OutboundRouter,
     accept_tx: &mpsc::Sender<MuxStream>,
     state: &Mutex<MuxState>,
-) -> Option<StreamEntry> {
+) -> Result<Option<StreamEntry>, TunnelError> {
     let mut state = state.lock().await;
+    if state.is_retired(stream_id) {
+        return Ok(None);
+    }
     if let Some(entry) = state.streams.get(&stream_id) {
-        return Some(entry.clone());
+        return Ok(Some(entry.clone()));
     }
     if state.streams.len() >= state.max_streams {
-        return None;
+        state.retire(stream_id)?;
+        outbound.reset_stream(stream_id)?;
+        return Ok(None);
     }
 
+    let (reset_tx, reset_rx) = watch::channel(false);
     let (data_tx, data_rx) = mpsc::channel(STREAM_BUFFER_SIZE);
     let dgram_q = DatagramQueue::new(DATAGRAM_QUEUE_SIZE);
     let entry = StreamEntry {
+        reset: reset_tx,
         data_tx,
         dgram_q: dgram_q.clone(),
     };
     let stream = MuxStream {
         stream_id,
+        reset: reset_rx,
         rx: data_rx,
         dgram_rx: dgram_q,
         outbound: outbound.clone(),
         partial: Bytes::new(),
         closed: false,
     };
-    accept_tx.try_send(stream).ok()?;
+    if accept_tx.try_send(stream).is_err() {
+        state.retire(stream_id)?;
+        outbound.reset_stream(stream_id)?;
+        return Ok(None);
+    }
     state.streams.insert(stream_id, entry.clone());
-    Some(entry)
+    Ok(Some(entry))
 }
 
 async fn dispatch_inbound_frame(
@@ -893,9 +999,8 @@ async fn dispatch_inbound_frame(
             if stream_id == 0 {
                 return Err(TunnelError::ConnectionClosed);
             }
-            let Some(entry) = inbound_stream_entry(stream_id, outbound, accept_tx, state).await
+            let Some(entry) = inbound_stream_entry(stream_id, outbound, accept_tx, state).await?
             else {
-                let _ = outbound.priority_tx.try_send(Frame::close(stream_id));
                 return Ok(());
             };
 
@@ -909,9 +1014,12 @@ async fn dispatch_inbound_frame(
                     mpsc::error::TrySendError::Closed(_) => "data_tx closed",
                 };
                 tracing::warn!(stream_id, reason, "resetting stream");
-                state.lock().await.streams.remove(&stream_id);
+                let mut state = state.lock().await;
+                state.streams.remove(&stream_id);
+                state.retire(stream_id)?;
+                let _ = entry.reset.send(true);
                 entry.dgram_q.close();
-                let _ = outbound.priority_tx.try_send(Frame::close(stream_id));
+                outbound.reset_stream(stream_id)?;
             }
         }
 
@@ -941,9 +1049,13 @@ async fn dispatch_inbound_frame(
             }
             let entry = {
                 let mut state_guard = state.lock().await;
+                state_guard.retire(stream_id)?;
                 state_guard.streams.remove(&stream_id)
             };
             if let Some(entry) = entry {
+                if frame.header.flags.contains(FrameFlags::RST) {
+                    let _ = entry.reset.send(true);
+                }
                 entry.dgram_q.close();
                 let _ = entry.data_tx.try_send(Bytes::new());
             }
