@@ -30,6 +30,8 @@ On the viewer machine, run `star machines connect <machine-id> --join --listen-p
 
 This forwards one UDP service. The direct bridge uses application-provided encryption; full desktop capture, audio and input integration remains a separate prototype. Automatic relay fallback for this CLI flow is not implemented. An inactive bridge closes after 60 seconds; revoking the machine token stops the host at its next heartbeat. Hosts allow at most four simultaneous sessions.
 
+Host heartbeats follow a fixed cadence (`--heartbeat-secs`, 2–30 seconds, default 5); requests time out within the cadence or 10 seconds, whichever is shorter. The host reports online only after a successful control-plane acknowledgement. Ctrl+C cancels pending requests and closes all active bridges.
+
 ## Synthetic media benchmark
 
 Run `star-remote bench --frames 120 --fps 60 --bitrate-mbps 20 --loss-pct 3` to exercise real loopback QUIC, packet pacing, FEC, frame reassembly and recorded input. Supported bitrate is 1–100 Mbps and simulated video packet loss is 0–15%; frames and FPS must be positive. Loss is deterministic, not a model of burst loss or public-network conditions. The input lane is not subjected to this loss simulation.

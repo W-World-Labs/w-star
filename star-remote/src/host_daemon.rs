@@ -2,8 +2,8 @@
 //! - Automatically detects local OS/arch/hardware encoder (`VideoToolbox`/`NVENC`/`QSV`/`AMF`/`VAAPI`)
 //! - Sends periodic heartbeats to `POST /v1/machines/heartbeat` using the per-machine bearer token
 //! - Picks up owner-initiated `pending_connect` invitations, discovers STUN reflexive candidates,
-//!   answers `/v1/p2p/sessions/{id}/answer`, punches UDP hole, and bridges the local UDP target
-//!   (e.g. Sunshine / Moonlight) with adaptive FEC + Pacing!
+//!   publishes initiator candidates, punches UDP hole, and bridges one local UDP service.
+//! - Stops all sessions on token revocation or Ctrl+C; heartbeat requests share a fixed cadence.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -26,6 +26,10 @@ pub struct HostDaemonConfig {
 }
 
 pub async fn run_host_daemon(cfg: HostDaemonConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cfg.local_udp_port != 0,
+        "local UDP target port must be nonzero"
+    );
     star_tunnel::install_rustls_crypto_provider();
     let caps = HardwareCapabilities::detect();
     let hw_encoder = caps
@@ -44,89 +48,120 @@ pub async fn run_host_daemon(cfg: HostDaemonConfig) -> anyhow::Result<()> {
     let interval = Duration::from_secs(cfg.heartbeat_secs.clamp(2, 30));
 
     eprintln!(
-        "Star Remote Host online (control={}, encoder={}, local_udp=127.0.0.1:{})",
+        "Star Remote Host starting (control={}, encoder={}, local_udp=127.0.0.1:{})",
         cfg.control_url,
-        hw_encoder.as_deref().unwrap_or("synthetic"),
+        hw_encoder.as_deref().unwrap_or("unavailable"),
         cfg.local_udp_port
     );
 
     let mut sessions = tokio::task::JoinSet::new();
-    loop {
-        while sessions.try_join_next().is_some() {}
-        let resp = http
-            .post(&hb_url)
-            .bearer_auth(&cfg.machine_token)
-            .json(&serde_json::json!({
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "hostname": hostname,
-                "hw_encoder": hw_encoder,
-            }))
-            .send()
-            .await;
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut announced_online = false;
+    let result = tokio::select! {
+        result = async {
+            loop {
+                ticks.tick().await;
+                let resp = http
+                    .post(&hb_url)
+                    .timeout(interval.min(Duration::from_secs(10)))
+                    .bearer_auth(&cfg.machine_token)
+                    .json(&serde_json::json!({
+                        "os": std::env::consts::OS,
+                        "arch": std::env::consts::ARCH,
+                        "hostname": hostname,
+                        "hw_encoder": hw_encoder,
+                    }))
+                    .send()
+                    .await;
 
-        match resp {
-            Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                anyhow::bail!("machine token rejected or revoked by control plane (401)");
-            }
-            Ok(r) if r.status().is_success() => {
-                if let Ok(body) = r.json::<serde_json::Value>().await
-                    && let Some(invite) = body.get("pending_connect").filter(|v| !v.is_null())
-                    && let (Some(sid), Some(tok)) = (
-                        invite["session_id"].as_str(),
-                        invite["session_token"].as_str(),
-                    )
-                {
-                    let stun_servers: Vec<String> = invite["stun_servers"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let session_id = sid.to_string();
-                    let session_token = tok.to_string();
-                    let ctl = cfg.control_url.clone();
-                    let local_port = cfg.local_udp_port;
-                    let bitrate_mbps = cfg.bitrate_mbps;
-                    let fec_enabled = cfg.fec_enabled;
-                    let client = http.clone();
-                    if sessions.len() >= 4 {
-                        eprintln!(
-                            "Host already has four active P2P sessions; invite {session_id} skipped"
-                        );
-                        tokio::time::sleep(interval).await;
-                        continue;
+                match resp {
+                    Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                        anyhow::bail!("machine token rejected or revoked by control plane (401)");
                     }
-                    sessions.spawn(async move {
-                        if let Err(e) = accept_p2p_invite(
-                            client,
-                            &ctl,
-                            &session_id,
-                            &session_token,
-                            &stun_servers,
-                            local_port,
-                            bitrate_mbps,
-                            fec_enabled,
-                        )
-                        .await
-                        {
-                            eprintln!("P2P invite {session_id} ended: {e}");
+                    Ok(r) if r.status().is_success() => {
+                        let body = match r.json::<serde_json::Value>().await {
+                            Ok(body) => body,
+                            Err(error) => {
+                                eprintln!("Invalid heartbeat response: {error}");
+                                continue;
+                            }
+                        };
+                        if body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+                            eprintln!("Invalid heartbeat response: missing success acknowledgement");
+                            continue;
                         }
-                    });
+                        while let Some(result) = sessions.try_join_next() {
+                            if let Err(error) = result {
+                                eprintln!("P2P session task failed: {error}");
+                            }
+                        }
+                        if !announced_online {
+                            eprintln!("Star Remote Host online; waiting for owner connections");
+                            announced_online = true;
+                        }
+                        if let Some(invite) = body.get("pending_connect").filter(|v| !v.is_null())
+                            && let (Some(sid), Some(tok)) = (
+                                invite["session_id"].as_str(),
+                                invite["session_token"].as_str(),
+                            )
+                        {
+                            let stun_servers: Vec<String> = invite["stun_servers"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let session_id = sid.to_string();
+                            let session_token = tok.to_string();
+                            let ctl = cfg.control_url.clone();
+                            let local_port = cfg.local_udp_port;
+                            let bitrate_mbps = cfg.bitrate_mbps;
+                            let fec_enabled = cfg.fec_enabled;
+                            let client = http.clone();
+                            if sessions.len() >= 4 {
+                                eprintln!(
+                                    "Host already has four active P2P sessions; invite {session_id} skipped"
+                                );
+                                continue;
+                            }
+                            sessions.spawn(async move {
+                                if let Err(e) = accept_p2p_invite(
+                                    client,
+                                    &ctl,
+                                    &session_id,
+                                    &session_token,
+                                    &stun_servers,
+                                    local_port,
+                                    bitrate_mbps,
+                                    fec_enabled,
+                                )
+                                .await
+                                {
+                                    eprintln!("P2P invite {session_id} ended: {e}");
+                                }
+                            });
+                        }
+                    }
+                    Ok(r) => {
+                        eprintln!("Heartbeat failed with HTTP {}", r.status());
+                    }
+                    Err(e) => {
+                        eprintln!("Heartbeat error: {e}");
+                    }
                 }
             }
-            Ok(r) => {
-                eprintln!("Heartbeat failed with HTTP {}", r.status());
-            }
-            Err(e) => {
-                eprintln!("Heartbeat error: {e}");
-            }
+        } => result,
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            eprintln!("Stopping Star Remote Host and active P2P sessions");
+            Ok(())
         }
-
-        tokio::time::sleep(interval).await;
-    }
+    };
+    sessions.shutdown().await;
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
