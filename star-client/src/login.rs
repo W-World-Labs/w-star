@@ -13,6 +13,12 @@ pub fn credentials_path() -> PathBuf {
 
 /// Atomically persist `access_token` at the platform credentials path (0600 on Unix).
 pub fn save_token(access_token: &str) -> std::io::Result<()> {
+    if access_token.trim().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty access token",
+        ));
+    }
     crate::config::write_private_file(&credentials_path(), access_token.as_bytes())
 }
 
@@ -31,45 +37,70 @@ pub fn load_token() -> Option<String> {
 pub async fn device_login(w_id_url: &str, client_id: &str) -> anyhow::Result<String> {
     let cfg = SsoConfig::new(w_id_url, client_id, "", "", "");
 
-    // Step 1: request device + user code
-    let da = cfg.device_authorization().await?;
+    let authorize = async {
+        // Count request time against the server-issued code's lifetime too.
+        let started = tokio::time::Instant::now();
+        let da = cfg.device_authorization().await?;
+        anyhow::ensure!(
+            !da.device_code.trim().is_empty()
+                && !da.user_code.trim().is_empty()
+                && !da.verification_uri.trim().is_empty(),
+            "invalid device authorization response"
+        );
+        let deadline = started
+            .checked_add(Duration::from_secs(da.expires_in))
+            .ok_or_else(|| anyhow::anyhow!("invalid device authorization lifetime"))?;
+        anyhow::ensure!(
+            deadline > tokio::time::Instant::now(),
+            "Device code expired. Run `star login` again."
+        );
 
-    // Step 2: instruct user
-    eprintln!();
-    eprintln!("  Open this URL and enter the code below:");
-    eprintln!("    {}  (or: {})", da.verification_uri, da.user_code);
-    eprintln!();
-    eprintln!("  Waiting for authorization...");
+        eprintln!();
+        eprintln!(
+            "  Open: {}",
+            da.verification_uri_complete
+                .as_deref()
+                .filter(|uri| !uri.trim().is_empty())
+                .unwrap_or(&da.verification_uri)
+        );
+        eprintln!("  Code: {}", da.user_code);
+        eprintln!("  Waiting for authorization...");
 
-    let mut interval = da.interval.max(5);
-    let deadline = std::time::Instant::now() + Duration::from_secs(da.expires_in);
+        let polling = async {
+            let mut interval = da.interval.max(5);
+            loop {
+                tokio::time::sleep(Duration::from_secs(interval)).await;
+                match cfg
+                    .poll_device_token_interval(&da.device_code, interval)
+                    .await?
+                {
+                    DeviceTokenPoll::Complete { access_token } => {
+                        return Ok::<_, anyhow::Error>(access_token);
+                    }
+                    DeviceTokenPoll::Pending { next_interval } => interval = next_interval,
+                    DeviceTokenPoll::Denied => {
+                        anyhow::bail!("Authorization denied or expired. Run `star login` again.")
+                    }
+                }
+            }
+        };
+        // The deadline bounds both interval sleeps and a token request in flight.
+        tokio::time::timeout_at(deadline, polling)
+            .await
+            .map_err(|_| anyhow::anyhow!("Device code expired. Run `star login` again."))?
+    };
 
-    // Step 3: poll
-    loop {
-        tokio::time::sleep(Duration::from_secs(interval)).await;
-
-        if std::time::Instant::now() > deadline {
-            anyhow::bail!("Device code expired. Run `star login` again.");
+    let access_token = tokio::select! {
+        result = authorize => result?,
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            anyhow::bail!("Login cancelled; existing credentials were kept");
         }
-
-        match cfg
-            .poll_device_token_interval(&da.device_code, interval)
-            .await?
-        {
-            DeviceTokenPoll::Complete { access_token } => {
-                save_token(&access_token)?;
-                eprintln!(
-                    "  Logged in! Token saved to {}",
-                    credentials_path().display()
-                );
-                return Ok(access_token);
-            }
-            DeviceTokenPoll::Pending { next_interval } => {
-                interval = next_interval;
-            }
-            DeviceTokenPoll::Denied => {
-                anyhow::bail!("Authorization denied. Run `star login` again.");
-            }
-        }
-    }
+    };
+    save_token(&access_token)?;
+    eprintln!(
+        "  Logged in! Token saved to {}",
+        credentials_path().display()
+    );
+    Ok(access_token)
 }
