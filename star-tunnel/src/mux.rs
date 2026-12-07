@@ -404,7 +404,12 @@ impl MuxStreamReader {
         stream_io(&self.reset, async {
             tokio::select! {
                 biased;
-                dgram = dgram_rx.pop_async() => Ok(dgram),
+                dgram = dgram_rx.pop_async() => match dgram {
+                    Some(payload) => Ok(Some(payload)),
+                    // FIN closes both receive lanes, but reliable UDP payloads
+                    // already queued before it still need to be consumed.
+                    None => recv_length_prefixed(rx, framed_buf, closed, max_len).await,
+                },
                 framed = recv_length_prefixed(rx, framed_buf, closed, max_len) => framed,
             }
         })
