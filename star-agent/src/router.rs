@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::{
-    body::Body,
+    body::{Body, HttpBody},
     extract::State,
     http::{HeaderMap, Method, Request, Response, StatusCode, Uri},
     response::IntoResponse,
@@ -186,13 +186,14 @@ pub async fn handle_http_proxy(
     };
     let (mut sreader, swriter) = stream.split();
 
-    // Stream known-length requests; buffer unknown lengths before forwarding.
+    // Stream both known and unknown lengths without collecting the body.
     // The head requests upstream connection closure and strips hop-specific
-    // framing headers; the actual content length is added below.
+    // framing headers; outbound body framing is added below.
     let inbound_len = headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| req.body().is_end_stream().then_some(0));
 
     let mut req_bytes: u64 = 0;
     let mut upload_complete = false;
@@ -232,9 +233,13 @@ pub async fn handle_http_proxy(
                     return Err((StatusCode::BAD_GATEWAY, "request body truncated"));
                 }
             } else {
-                // Chunked / unknown-length inbound (rare — browsers send content-length):
-                // buffer to learn the length, with a generous safety cap.
-                let mut buf: Vec<u8> = Vec::new();
+                // Reframe decoded body data as HTTP/1.1 chunks. Forward the
+                // head immediately so an origin can reject a paused upload.
+                // Retain the unknown-length limit without a body-sized buffer.
+                head.extend_from_slice(b"transfer-encoding: chunked\r\n\r\n");
+                if write_tunnel_chunked(&swriter, &head).await.is_err() {
+                    return Err((StatusCode::BAD_GATEWAY, "failed to write to tunnel"));
+                }
                 while let Some(chunk) = body_stream.next().await {
                     let chunk = match chunk {
                         Ok(c) => c,
@@ -242,17 +247,25 @@ pub async fn handle_http_proxy(
                             return Err((StatusCode::BAD_GATEWAY, "request body truncated"));
                         }
                     };
-                    if buf.len() + chunk.len() > 256 * 1024 * 1024 {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    req_bytes += chunk.len() as u64;
+                    if req_bytes > 256 * 1024 * 1024 {
                         return Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
                     }
-                    buf.extend_from_slice(&chunk);
+                    let size = format!("{:x}\r\n", chunk.len());
+                    if write_tunnel_chunked(&swriter, size.as_bytes())
+                        .await
+                        .is_err()
+                        || write_tunnel_chunked(&swriter, &chunk).await.is_err()
+                        || write_tunnel_chunked(&swriter, b"\r\n").await.is_err()
+                    {
+                        return Err((StatusCode::BAD_GATEWAY, "tunnel write failed mid-body"));
+                    }
                 }
-                req_bytes = buf.len() as u64;
-                head.extend_from_slice(format!("content-length: {}\r\n\r\n", buf.len()).as_bytes());
-                if write_tunnel_chunked(&swriter, &head).await.is_err()
-                    || write_tunnel_chunked(&swriter, &buf).await.is_err()
-                {
-                    return Err((StatusCode::BAD_GATEWAY, "failed to write to tunnel"));
+                if write_tunnel_chunked(&swriter, b"0\r\n\r\n").await.is_err() {
+                    return Err((StatusCode::BAD_GATEWAY, "tunnel write failed mid-body"));
                 }
             }
 

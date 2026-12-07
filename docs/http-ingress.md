@@ -48,3 +48,10 @@ request buffering and idle timeouts. Do not treat its existing static-site
 configuration as a transparent Star tunnel configuration. See the
 [relay and CDN integration analysis](relay-cdn-integration.md) before combining
 the two paths.
+
+Unknown-length HTTP request bodies are forwarded as HTTP/1.1 chunks to the
+local service. The Agent sends the request head immediately, allowing an origin
+to reject a paused chunked upload. It retains the 256 MiB decoded-body limit
+without collecting the entire request in memory. Known-length bodies retain
+their existing streaming path; empty requests and WebSocket handshakes use zero
+Content-Length. Every ingress layer must allow streaming for early responses.
