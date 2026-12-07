@@ -1,64 +1,10 @@
-//! End-to-end regression for chunked-response de-framing (stage-0 缺陷1).
-//!
-//! Before the fix, the agent relayed `transfer-encoding: chunked` upstream
-//! bodies verbatim, so the public client received the raw chunk framing
-//! (`5\r\nHello\r\n6\r\n World\r\n0\r\n\r\n`) instead of the decoded payload —
-//! silent body corruption. This test stands up a real `star_tunnel` mux pair
-//! (the same transport the agent uses), has a mock origin reply with a chunked
-//! HTTP response, and drives the agent-side producer loop to prove the public
-//! client receives exactly `Hello World`.
-//!
-//! ## Which layer this covers
-//!
-//! `star-agent` ships only a `[[bin]]` target (no `lib`), so an integration
-//! test in `tests/` cannot import the bin-private `router`/`dechunker` modules.
-//! Two layers are therefore tested at two places:
-//!
-//!  * **`dechunk_one` boundaries** — inline `#[cfg(test)]` unit tests in
-//!    `src/dechunker.rs` (one_chunk / terminator / half_size_line / bad_hex /
-//!    chunk_ext_skipped / data_not_complete).
-//!  * **`parse_response_head` chunked detection** — inline unit tests in
-//!    `src/router.rs` (`response_head_detects_chunked`).
-//!  * **transport-level end-to-end (this file)** — the exact `parse_response_head`
-//!    + dechunk producer-loop pipeline the router runs, exercised over a live
-//!      `transport::memory::pair` + `Multiplexer`. Because the bin module is not
-//!      importable, the pipeline under test is a faithful mirror of
-//!      `router.rs::handle_http_proxy`'s response producer; it asserts the relayed
-//!      bytes equal the decoded payload (`Hello World`), reproducing/closing the
-//!      corruption bug at the byte level over the real tunnel substrate.
-
-use std::ops::Range;
-
+//! Tunnel-level response relay checks using the production chunk decoder.
+//! Full Agent HTTP behavior is also exercised by the manual wire smoke checks.
 use bytes::{Bytes, BytesMut};
 use star_tunnel::{Multiplexer, transport::memory};
-
-// ── Mirrors of the bin-private logic under test (kept byte-identical) ────────
-
-/// Mirror of `src/dechunker.rs::dechunk_one` (verified against its inline unit
-/// tests). RFC 7230 §4.1 single-chunk peel.
-fn dechunk_one(buf: &[u8]) -> Option<(usize, Option<Range<usize>>)> {
-    let size_line_end = buf.windows(2).position(|w| w == b"\r\n")?;
-    let size_str = &buf[..size_line_end];
-    let hex = size_str.split(|&b| b == b';').next().unwrap_or(size_str);
-    if hex.is_empty() {
-        return None;
-    }
-    let size = usize::from_str_radix(std::str::from_utf8(hex).ok()?.trim(), 16).ok()?;
-    let data_start = size_line_end + 2;
-    if size == 0 {
-        return Some((data_start, None));
-    }
-    let data_end = data_start + size;
-    let frame_end = data_end + 2;
-    if buf.len() < frame_end {
-        return None;
-    }
-    Some((frame_end, Some(data_start..data_end)))
-}
-
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
-}
+#[path = "../src/dechunker.rs"]
+mod dechunker;
+use dechunker::ChunkDecoder;
 
 fn find_header_terminator(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
@@ -145,27 +91,17 @@ async fn relay_through_agent(upstream: &[u8]) -> Vec<u8> {
         let mut acc = BytesMut::new();
         acc.extend_from_slice(&leftover);
         let mut buf = vec![0u8; 64 * 1024];
-        'outer: loop {
-            loop {
-                match dechunk_one(&acc) {
-                    Some((consumed, Some(range))) => {
-                        out.extend_from_slice(&acc[range]);
-                        let _ = acc.split_to(consumed);
-                    }
-                    Some((_, None)) => break 'outer,
-                    None => {
-                        if find_crlf(&acc).is_some() {
-                            break 'outer; // malformed framing
-                        }
-                        break; // partial — read more
-                    }
-                }
+        let mut decoder = ChunkDecoder::default();
+        loop {
+            while let Some(payload) = decoder.decode(&mut acc).unwrap() {
+                out.extend_from_slice(&payload);
             }
-            match sreader.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => acc.extend_from_slice(&buf[..n]),
-                Err(_) => break,
+            if decoder.is_done() {
+                break;
             }
+            let n = sreader.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "truncated chunked response");
+            acc.extend_from_slice(&buf[..n]);
         }
     } else {
         out.extend_from_slice(&leftover);
@@ -204,4 +140,64 @@ async fn non_chunked_response_relayed_verbatim() {
         received_body, b"Hello World",
         "non-chunked body relayed verbatim"
     );
+}
+
+// Existing decoder checks live here so the production implementation is tested
+// directly rather than duplicated in this integration target.
+#[test]
+fn one_chunk() {
+    let mut decoder = ChunkDecoder::default();
+    let mut buf = BytesMut::from(b"5\r\nHello\r\n".as_slice());
+    assert_eq!(decoder.decode(&mut buf).unwrap().unwrap(), "Hello");
+    assert!(decoder.decode(&mut buf).unwrap().is_none());
+    assert!(buf.is_empty());
+}
+#[test]
+fn terminator() {
+    let mut decoder = ChunkDecoder::default();
+    assert!(
+        decoder
+            .decode(&mut BytesMut::from(b"0\r\n\r\n".as_slice()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(decoder.is_done());
+}
+#[test]
+fn half_size_line() {
+    assert!(
+        ChunkDecoder::default()
+            .decode(&mut BytesMut::from(b"5\r".as_slice()))
+            .unwrap()
+            .is_none()
+    );
+}
+#[test]
+fn bad_hex() {
+    assert!(
+        ChunkDecoder::default()
+            .decode(&mut BytesMut::from(b"zz\r\n".as_slice()))
+            .is_err()
+    );
+}
+#[test]
+fn chunk_ext_skipped() {
+    assert_eq!(
+        ChunkDecoder::default()
+            .decode(&mut BytesMut::from(b"5;name=v\r\nHello\r\n".as_slice()))
+            .unwrap()
+            .unwrap(),
+        "Hello"
+    );
+}
+#[test]
+fn data_not_complete() {
+    let mut decoder = ChunkDecoder::default();
+    let mut buf = BytesMut::from(b"5\r\nHel".as_slice());
+    assert_eq!(decoder.decode(&mut buf).unwrap().unwrap(), "Hel");
+    assert!(decoder.decode(&mut buf).unwrap().is_none());
+    buf.extend_from_slice(b"lo\r\n0\r\n\r\n");
+    assert_eq!(decoder.decode(&mut buf).unwrap().unwrap(), "lo");
+    assert!(decoder.decode(&mut buf).unwrap().is_none());
+    assert!(decoder.is_done());
 }

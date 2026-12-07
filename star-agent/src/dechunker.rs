@@ -1,73 +1,105 @@
-//! RFC 7230 §4.1 chunked-transfer-encoding 流式解帧器。无状态：从缓冲解一个 chunk，
-//! 跨 read 边界的半截 chunk 由调用方续缓冲（返回 None = 需要更多字节）。
-use std::ops::Range;
+//! Incremental HTTP chunk decoding. Payload is emitted as it arrives, without
+//! buffering an entire chunk; incomplete framing stays in the caller's buffer.
+use bytes::{Bytes, BytesMut};
+use std::io::{Error, ErrorKind, Result};
 
-/// 解出 buf 起始处的一个 chunk。
-/// Some((consumed, Some(range))) = 数据 chunk；Some((consumed, None)) = 终止 chunk(EOF)；None = 字节不足。
-pub fn dechunk_one(buf: &[u8]) -> Option<(usize, Option<Range<usize>>)> {
-    let size_line_end = find_crlf(buf)?;
-    let size_str = &buf[..size_line_end];
-    let hex = size_str.split(|&b| b == b';').next().unwrap_or(size_str);
-    let size = parse_hex_usize(hex)?;
-    let data_start = size_line_end + 2;
-    if size == 0 {
-        return Some((data_start, None));
-    }
-    let data_end = data_start + size;
-    let frame_end = data_end + 2; // chunk-data 后的 CRLF
-    if buf.len() < frame_end {
-        return None;
-    }
-    Some((frame_end, Some(data_start..data_end)))
+const MAX_SIZE_LINE: usize = 8 * 1024;
+const MAX_TRAILERS: usize = 64 * 1024;
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Size,
+    Data(usize),
+    DataEnd,
+    Trailers,
+    Done,
 }
 
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
+#[derive(Default)]
+pub struct ChunkDecoder {
+    state: State,
+    trailer_bytes: usize,
 }
 
-fn parse_hex_usize(b: &[u8]) -> Option<usize> {
-    if b.is_empty() {
-        return None;
+impl ChunkDecoder {
+    /// Returns a decoded payload, or None when more bytes are needed or done.
+    pub fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<Bytes>> {
+        loop {
+            match self.state {
+                State::Size => {
+                    let end = buf.windows(2).position(|w| w == b"\r\n");
+                    if end.unwrap_or(buf.len()) > MAX_SIZE_LINE {
+                        return Err(invalid("chunk size line too long"));
+                    }
+                    let Some(end) = end else { return Ok(None) };
+                    let hex = buf[..end].split(|&b| b == b';').next().unwrap_or_default();
+                    if hex.is_empty() || !hex.iter().all(u8::is_ascii_hexdigit) {
+                        return Err(invalid("invalid chunk size"));
+                    }
+                    let size = usize::from_str_radix(std::str::from_utf8(hex).unwrap(), 16)
+                        .map_err(|_| invalid("chunk size overflow"))?;
+                    let _ = buf.split_to(end + 2);
+                    self.state = if size == 0 {
+                        State::Trailers
+                    } else {
+                        State::Data(size)
+                    };
+                }
+                State::Data(remaining) => {
+                    if buf.is_empty() {
+                        return Ok(None);
+                    }
+                    let count = remaining.min(buf.len());
+                    self.state = if count == remaining {
+                        State::DataEnd
+                    } else {
+                        State::Data(remaining - count)
+                    };
+                    return Ok(Some(buf.split_to(count).freeze()));
+                }
+                State::DataEnd => {
+                    if buf.len() < 2 {
+                        return Ok(None);
+                    }
+                    if &buf[..2] != b"\r\n" {
+                        return Err(invalid("missing chunk data terminator"));
+                    }
+                    let _ = buf.split_to(2);
+                    self.state = State::Size;
+                }
+                State::Trailers => {
+                    let end = buf.windows(2).position(|w| w == b"\r\n");
+                    if self.trailer_bytes + end.unwrap_or(buf.len()) > MAX_TRAILERS {
+                        return Err(invalid("chunk trailers too long"));
+                    }
+                    let Some(end) = end else { return Ok(None) };
+                    if end != 0 {
+                        let line = &buf[..end];
+                        let Some(colon) = line.iter().position(|&b| b == b':') else {
+                            return Err(invalid("invalid chunk trailer"));
+                        };
+                        axum::http::HeaderName::from_bytes(&line[..colon])
+                            .map_err(|_| invalid("invalid chunk trailer name"))?;
+                        axum::http::HeaderValue::from_bytes(&line[colon + 1..])
+                            .map_err(|_| invalid("invalid chunk trailer value"))?;
+                    }
+                    let _ = buf.split_to(end + 2);
+                    self.trailer_bytes += end + 2;
+                    if end == 0 {
+                        self.state = State::Done;
+                    }
+                }
+                State::Done => return Ok(None),
+            }
+        }
     }
-    usize::from_str_radix(std::str::from_utf8(b).ok()?.trim(), 16).ok()
+
+    pub fn is_done(&self) -> bool {
+        matches!(self.state, State::Done)
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn one_chunk() {
-        let b = b"5\r\nHello\r\n";
-        let (c, r) = dechunk_one(b).unwrap();
-        assert_eq!(c, b.len());
-        assert_eq!(&b[r.unwrap()], b"Hello");
-    }
-
-    #[test]
-    fn terminator() {
-        assert_eq!(dechunk_one(b"0\r\n\r\n").unwrap().1, None);
-    }
-
-    #[test]
-    fn half_size_line() {
-        assert!(dechunk_one(b"5\r").is_none());
-    }
-
-    #[test]
-    fn bad_hex() {
-        assert!(dechunk_one(b"zz\r\n").is_none());
-    }
-
-    #[test]
-    fn chunk_ext_skipped() {
-        let b = b"5;name=v\r\nHello\r\n";
-        let (_, r) = dechunk_one(b).unwrap();
-        assert_eq!(&b[r.unwrap()], b"Hello");
-    }
-
-    #[test]
-    fn data_not_complete() {
-        assert!(dechunk_one(b"5\r\nHel").is_none());
-    }
+fn invalid(message: &'static str) -> Error {
+    Error::new(ErrorKind::InvalidData, message)
 }

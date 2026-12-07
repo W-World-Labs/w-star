@@ -244,55 +244,40 @@ pub async fn handle_http_proxy(
     tokio::spawn(async move {
         let mut resp_bytes: u64 = 0;
         if is_chunked {
-            // De-chunk the upstream body before relaying. RFC 7230 chunk framing
-            // ("5\r\nHello\r\n…0\r\n\r\n") must NOT leak into the public client's
-            // stream. Accumulate raw bytes, peel off whole chunks, and forward
-            // only the decoded payloads. `resp_bytes` counts decoded payload.
-            let mut acc = bytes::BytesMut::new();
-            acc.extend_from_slice(&leftover);
+            let mut decoder = crate::dechunker::ChunkDecoder::default();
+            let mut acc = bytes::BytesMut::from(leftover.as_ref());
             let mut buf = vec![0u8; 64 * 1024];
-            let mut done = false;
-            'outer: loop {
-                // Drain every complete chunk currently buffered.
+            let result: std::io::Result<()> = async {
                 loop {
-                    match crate::dechunker::dechunk_one(&acc) {
-                        Some((consumed, Some(range))) => {
-                            let payload = Bytes::copy_from_slice(&acc[range]);
-                            resp_bytes += payload.len() as u64;
-                            let _ = acc.split_to(consumed);
-                            if tx.send(Ok(payload)).await.is_err() {
-                                break 'outer; // public client hung up
-                            }
-                        }
-                        Some((_, None)) => {
-                            // Terminal 0-length chunk: body complete.
-                            done = true;
-                            break 'outer;
-                        }
-                        None => {
-                            // Either a partial chunk (need more bytes) or a
-                            // malformed size line. If the size line is already
-                            // complete (a CRLF is present) yet parsing failed,
-                            // the framing is illegal — stop rather than spin.
-                            if find_crlf(&acc).is_some() {
-                                tracing::warn!(
-                                    "malformed chunked framing from upstream; truncating body"
-                                );
-                                break 'outer;
-                            }
-                            break; // partial size line: read more
-                        }
+                    while let Some(payload) = decoder.decode(&mut acc)? {
+                        resp_bytes += payload.len() as u64;
+                        tx.send(Ok(payload)).await.map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "public client closed",
+                            )
+                        })?;
                     }
-                }
-                match sreader.read(&mut buf).await {
-                    Ok(0) => break, // upstream closed mid-body (no terminal chunk)
-                    Ok(n) => acc.extend_from_slice(&buf[..n]),
-                    Err(_) => break,
+                    if decoder.is_done() {
+                        return Ok(());
+                    }
+                    let n = sreader
+                        .read(&mut buf)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "truncated chunked response",
+                        ));
+                    }
+                    acc.extend_from_slice(&buf[..n]);
                 }
             }
-            if !done && !acc.is_empty() && find_crlf(&acc).is_none() {
-                // Trailing partial size line at EOF — nothing decodable left.
-                tracing::warn!("truncated chunked body from upstream");
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "chunked response failed");
+                let _ = tx.send(Err(error)).await;
             }
         } else {
             if !leftover.is_empty() {
@@ -391,13 +376,6 @@ fn build_forward_request_head(method: &Method, uri: &Uri, headers: &HeaderMap) -
 /// Find the `\r\n\r\n` header terminator, returning the index of its first byte.
 fn find_header_terminator(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-/// Find the first `\r\n`, returning the index of its first byte. Used by the
-/// chunked producer to tell a partial size line (no CRLF yet → read more) from a
-/// malformed one (CRLF present but `dechunk_one` still failed → illegal framing).
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
 }
 
 /// Parse the response head section (everything up to and including the
