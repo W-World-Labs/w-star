@@ -54,7 +54,7 @@ An explicit registration rejection exits with status 1 and explains the failure 
 
 TCP tunnels connect to the local service as soon as a public connection arrives, so services can send a greeting before the public client writes. This requires an updated agent and client or SDK; older clients still open the local connection on the first incoming payload.
 
-HTTP tunnels support HTTP/1.1 WebSocket upgrades, including subprotocols, authentication headers and opaque bidirectional frames. Upgrade requests must not contain a body. The local application handles WebSocket authentication and protocol negotiation; HTTP/2 extended CONNECT and other upgrade protocols are not supported.
+HTTP tunnels support HTTP/1.1 WebSocket upgrades, including subprotocols, authentication headers and opaque bidirectional frames. Upgrade requests must not contain a body. The local application handles WebSocket authentication and protocol negotiation; HTTP/2 extended CONNECT and other upgrade protocols are not supported. Tunnel hostnames below `STAR_AGENT_DOMAIN` own their full path space, including `/ws`, `/v1/health` and `/v1/probe`; agent endpoints remain available on the agent host.
 
 `star serve` streams file downloads through its existing WebDAV handler. Downloads support byte ranges for resuming, ETags and conditional requests, while retaining the directory listing, password authentication and path confinement.
 

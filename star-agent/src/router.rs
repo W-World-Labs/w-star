@@ -21,6 +21,25 @@ use crate::audit::{AuditRecord, redact_query, truncate_path};
 use star_proto::{ControlMessage, message::StreamProtocol};
 use star_tunnel::Multiplexer;
 
+/// Tunnel hostnames own their entire path space, including agent API paths.
+/// Keep this inside telemetry so proxied reserved paths are still observed.
+pub async fn route_tunnel_host(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response<Body> {
+    let tunnel_host = req
+        .headers()
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|host| extract_subdomain(host, &state.config.l2_domain).is_some());
+    if tunnel_host {
+        handle_http_proxy(State(state), req).await.into_response()
+    } else {
+        next.run(req).await
+    }
+}
+
 /// Max bytes per mux write. The mux frame length field is a `u16`
 /// (`MAX_PAYLOAD_LEN` = 65535) and `MuxStreamWriter::write` emits exactly one
 /// frame per call with no internal chunking, so any single write larger than

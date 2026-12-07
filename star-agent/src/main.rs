@@ -249,6 +249,10 @@ async fn run_agent(config: AgentConfig) {
         .route("/v1/probe", get(agent_probe_handler))
         .route("/ws", get(ws_upgrade_handler))
         .fallback(any(router::handle_http_proxy))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            router::route_tunnel_host,
+        ))
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
             telemetry,
