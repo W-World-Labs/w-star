@@ -115,22 +115,33 @@ impl HidEvent {
     }
 }
 
-/// Sliding-window deduplicator so loss-triggered redundant HID copies are never
-/// double-injected on the host OS.
+/// Deduplicates the latest 256 sequence numbers, including reordered copies.
+/// Older events are rejected. Sequences may wrap at `u32::MAX`; forward jumps
+/// must be smaller than half the sequence space. Use a new instance per session.
 #[derive(Debug, Default)]
 pub struct HidDeduplicator {
     seen: VecDeque<u32>,
+    latest: Option<u32>,
 }
 
 impl HidDeduplicator {
     const WINDOW: usize = 256;
 
     pub fn accept(&mut self, seq: u32) -> bool {
+        match self.latest {
+            Some(latest)
+                if seq.wrapping_sub(latest) != 0 && seq.wrapping_sub(latest) < (1 << 31) =>
+            {
+                self.latest = Some(seq);
+                self.seen
+                    .retain(|seen| seq.wrapping_sub(*seen) < Self::WINDOW as u32);
+            }
+            Some(latest) if latest.wrapping_sub(seq) >= Self::WINDOW as u32 => return false,
+            None => self.latest = Some(seq),
+            _ => {}
+        }
         if self.seen.contains(&seq) {
             return false;
-        }
-        if self.seen.len() >= Self::WINDOW {
-            self.seen.pop_front();
         }
         self.seen.push_back(seq);
         true
