@@ -24,6 +24,7 @@ tracing = { workspace = true }
 star-telemetry = { path = "../star-telemetry" }
 axum = { version = "0.8.9", features = ["ws"] }
 futures-util = "0.3"
+httparse = "1"
 uuid = { version = "1", features = ["v4"] }
 reqwest = { version = "0.13", features = ["json", "rustls-no-provider"], default-features = false }
 async-trait = "0.1.92"

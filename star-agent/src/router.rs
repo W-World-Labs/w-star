@@ -187,44 +187,48 @@ pub async fn handle_http_proxy(
     const MAX_HEAD: usize = 64 * 1024;
     let mut head_buf: Vec<u8> = Vec::with_capacity(8 * 1024);
     let mut tmp = vec![0u8; 64 * 1024];
-    let mut body_start: Option<usize> = None;
-    loop {
-        let n = match sreader.read(&mut tmp).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        head_buf.extend_from_slice(&tmp[..n]);
+    let mut head_bytes = 0;
+    let parsed = loop {
         if let Some(pos) = find_header_terminator(&head_buf) {
-            body_start = Some(pos + 4);
-            break;
+            let end = pos + 4;
+            head_bytes += end;
+            if head_bytes > MAX_HEAD {
+                break None;
+            }
+            let Some((status, headers, chunked)) = parse_response_head(&head_buf[..end]) else {
+                break None;
+            };
+            if status.is_informational() {
+                // Interim responses precede the final response. Protocol upgrades
+                // require a separate bidirectional proxy path.
+                if status == StatusCode::SWITCHING_PROTOCOLS {
+                    break None;
+                }
+                head_buf.drain(..end);
+                continue;
+            }
+            break Some((
+                status,
+                headers,
+                chunked,
+                Bytes::copy_from_slice(&head_buf[end..]),
+            ));
         }
-        if head_buf.len() > MAX_HEAD {
-            break;
+        if head_bytes + head_buf.len() >= MAX_HEAD {
+            break None;
         }
-    }
-
-    // Origin accepted the stream but sent nothing back, then closed.
-    if body_start.is_none() && head_buf.is_empty() {
+        match sreader.read(&mut tmp).await {
+            Ok(0) | Err(_) => break None,
+            Ok(n) => head_buf.extend_from_slice(&tmp[..n]),
+        }
+    };
+    let Some((status, resp_headers, is_chunked, leftover)) = parsed else {
         let _ = swriter.shutdown().await;
-        return (StatusCode::BAD_GATEWAY, "no response from tunnel").into_response();
-    }
-
-    let (status, resp_headers, is_chunked, leftover) = match body_start {
-        Some(bs) => {
-            let (st, hs, chunked) = parse_response_head(&head_buf[..bs]);
-            (st, hs, chunked, Bytes::copy_from_slice(&head_buf[bs..]))
-        }
-        // No parseable head (or none within the cap): treat all bytes as body.
-        None => (
-            StatusCode::OK,
-            vec![(
-                "content-type".to_string(),
-                "application/octet-stream".to_string(),
-            )],
-            false,
-            Bytes::copy_from_slice(&head_buf),
-        ),
+        return (
+            StatusCode::BAD_GATEWAY,
+            "invalid or incomplete upstream response head",
+        )
+            .into_response();
     };
 
     // Producer task: emit the leftover + drain the tunnel to EOF into the body
@@ -330,7 +334,7 @@ pub async fn handle_http_proxy(
     }
     let mut has_ct = false;
     for (name, value) in &resp_headers {
-        if name.eq_ignore_ascii_case("content-type") {
+        if name.as_str().eq_ignore_ascii_case("content-type") {
             has_ct = true;
         }
         builder = builder.header(name, value);
@@ -378,60 +382,72 @@ fn find_header_terminator(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// Parse the response head section (everything up to and including the
-/// `\r\n\r\n`) into a status, the headers to forward to the public client, and
-/// a flag indicating whether the upstream framed the body as
-/// `transfer-encoding: chunked`.
-///
-/// Drops framing/hop-by-hop headers (`content-length`, `transfer-encoding`,
-/// `connection`, `keep-alive`): the body is relayed verbatim and re-framed by
-/// axum for the public client, so the upstream's framing headers must not leak
-/// through (matches the previous buffered behavior, minus the size cap).
-///
-/// When the dropped `transfer-encoding` header is `chunked`, the returned bool
-/// is `true` so the response producer can de-chunk the body before relaying it
-/// (the chunk framing must NOT leak into the public client's stream). Forcing
-/// `Connection: close` on the request makes chunked responses uncommon (origins
-/// prefer content-length / close-delimited when told to close), but it is not a
-/// guarantee — chunked is now handled directly rather than corrupting the body.
-fn parse_response_head(head: &[u8]) -> (StatusCode, Vec<(String, String)>, bool) {
-    let head_str = String::from_utf8_lossy(head);
-    let mut lines = head_str.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    // "HTTP/1.x NNN reason"
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse::<u16>().ok())
-        .and_then(|c| StatusCode::from_u16(c).ok())
-        .unwrap_or(StatusCode::OK);
-
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut is_chunked = false;
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim();
-            let value = value.trim();
-            let lname = name.to_ascii_lowercase();
-            // Detect chunked framing on the (dropped) transfer-encoding header so
-            // the producer can de-chunk; `chunked` is the last coding per RFC 7230
-            // §3.3.1, so a substring match tolerates e.g. "gzip, chunked".
-            if lname == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
-            }
-            if matches!(
-                lname.as_str(),
-                "content-length" | "transfer-encoding" | "connection" | "keep-alive"
-            ) {
-                continue;
-            }
-            out.push((name.to_string(), value.to_string()));
-        }
+/// Parse a complete HTTP/1 response head with the existing HTTP parser. Keep
+/// opaque header values and repeated fields, but remove connection-level and
+/// framing headers because Axum frames the decoded body for the public client.
+fn parse_response_head(head: &[u8]) -> Option<(StatusCode, HeaderMap, bool)> {
+    let mut slots = [httparse::EMPTY_HEADER; 128];
+    let mut response = httparse::Response::new(&mut slots);
+    if response.parse(head).ok()? != httparse::Status::Complete(head.len()) {
+        return None;
     }
-    (status, out, is_chunked)
+    let status = StatusCode::from_u16(response.code?).ok()?;
+    if status.as_u16() >= 600 {
+        return None;
+    }
+    let mut headers = HeaderMap::new();
+    let mut is_chunked = false;
+    let mut content_length = None;
+    for header in response.headers {
+        let name = axum::http::HeaderName::from_bytes(header.name.as_bytes()).ok()?;
+        let value = axum::http::HeaderValue::from_bytes(header.value).ok()?;
+        if name == axum::http::header::TRANSFER_ENCODING {
+            // Unsupported transfer codings cannot be silently stripped: their
+            // bytes would otherwise be presented as a decoded entity body.
+            if is_chunked || !value.to_str().ok()?.trim().eq_ignore_ascii_case("chunked") {
+                return None;
+            }
+            is_chunked = true;
+        }
+        if name == axum::http::header::CONTENT_LENGTH {
+            let raw = value.to_str().ok()?;
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let length = raw.parse::<u64>().ok()?;
+            if content_length.is_some_and(|previous| previous != length) {
+                return None;
+            }
+            content_length = Some(length);
+        }
+        headers.append(name, value);
+    }
+    if is_chunked && content_length.is_some() {
+        return None;
+    }
+    // Connection may name additional fields which apply to this hop only.
+    let connection_fields: Vec<_> = headers
+        .get_all(axum::http::header::CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&b| b == b','))
+        .map(|field| axum::http::HeaderName::from_bytes(field.trim_ascii()).ok())
+        .collect::<Option<_>>()?;
+    for field in connection_fields {
+        headers.remove(field);
+    }
+    for name in [
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+    Some((status, headers, is_chunked))
 }
 
 /// Serve a bound public TCP port for one tunnel. Peer tasks share its lifetime.
@@ -683,11 +699,15 @@ mod tests {
         // and locate the body start so the rest can stream verbatim.
         let raw = b"HTTP/1.1 207 Multi-Status\r\ncontent-type: application/xml\r\ncontent-length: 5\r\nconnection: close\r\nx-foo: bar\r\n\r\nHELLO-BODY";
         let pos = find_header_terminator(raw).expect("terminator present");
-        let (status, headers, is_chunked) = parse_response_head(&raw[..pos + 4]);
+        let (status, headers, is_chunked) = parse_response_head(&raw[..pos + 4]).unwrap();
 
         assert_eq!(status, StatusCode::from_u16(207).unwrap());
         assert!(!is_chunked, "content-length response is not chunked");
-        let has = |k: &str| headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(k));
+        let has = |k: &str| {
+            headers
+                .iter()
+                .any(|(n, _)| n.as_str().eq_ignore_ascii_case(k))
+        };
         assert!(has("content-type"), "content-type preserved");
         assert!(has("x-foo"), "arbitrary header preserved");
         assert!(!has("content-length"), "framing header dropped");
@@ -703,19 +723,19 @@ mod tests {
         let raw =
             b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n";
         let pos = find_header_terminator(raw).expect("terminator present");
-        let (status, headers, is_chunked) = parse_response_head(&raw[..pos + 4]);
+        let (status, headers, is_chunked) = parse_response_head(&raw[..pos + 4]).unwrap();
         assert_eq!(status, StatusCode::OK);
         assert!(is_chunked, "transfer-encoding: chunked must set is_chunked");
         assert!(
             !headers
                 .iter()
-                .any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding")),
+                .any(|(n, _)| n.as_str().eq_ignore_ascii_case("transfer-encoding")),
             "transfer-encoding header still dropped"
         );
         assert!(
             headers
                 .iter()
-                .any(|(n, _)| n.eq_ignore_ascii_case("content-type")),
+                .any(|(n, _)| n.as_str().eq_ignore_ascii_case("content-type")),
             "non-framing headers preserved"
         );
     }
