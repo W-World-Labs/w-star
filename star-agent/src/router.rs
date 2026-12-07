@@ -17,6 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::AppState;
 use crate::audit::{AuditRecord, redact_query, truncate_path};
+use star_proto::{ControlMessage, message::StreamProtocol};
 use star_tunnel::Multiplexer;
 
 /// Max bytes per mux write. The mux frame length field is a `u16`
@@ -532,13 +533,22 @@ pub async fn serve_tcp_listener(
             _ = &mut stop => break Ok(()),
             _ = peers.join_next(), if !peers.is_empty() => {}
             accepted = listener.accept() => {
-                let (tcp, _) = match accepted {
+                let (tcp, peer) = match accepted {
                     Ok(connection) => connection,
                     Err(error) => break Err(error),
                 };
                 let mux = mux.clone();
                 peers.spawn(async move {
                     if let Ok(stream) = mux.open_stream().await {
+                        let stream_id = stream.stream_id();
+                        if mux.send_control(ControlMessage::NewStream {
+                            stream_id,
+                            remote_addr: peer.to_string(),
+                            protocol: StreamProtocol::Tcp,
+                        }).await.is_err() {
+                            let _ = mux.reset_stream(stream_id).await;
+                            return;
+                        }
                         let _ = stream.bridge_tcp(tcp).await;
                     }
                 });

@@ -50,6 +50,8 @@ Tunnel commands accept `--output json` (or `STAR_OUTPUT=json`): `star <port>`, `
 
 An explicit registration rejection exits with status 1 and explains the failure on stderr, including rejection during reconnection. Transient transport failures retain the existing retry behavior. The main tunnel commands reject local target port 0 and unsupported `--proto` values during argument parsing (status 2); P2P's `--listen-port 0` still requests a dynamic listener port.
 
+TCP tunnels connect to the local service as soon as a public connection arrives, so services can send a greeting before the public client writes. This requires an updated agent and client or SDK; older clients still open the local connection on the first incoming payload.
+
 Control-plane requests for tunnel creation, connect-token resolution, machine management, status and regions use a 5-second connection timeout and a 10-second total timeout, including response bodies. `status` and `regions` exit with status 1 on HTTP failures or invalid JSON. Optional direct-connection region lookup uses the same deadline and retains its fallback to the configured server.
 
 Applicable commands accept `--server`, `--token`, `--region`, and `--subdomain` before or after the subcommand. Explicit options override environment values; repeating an option uses its last value. For example, `star --server ws://localhost:8443 --token TOKEN http 3000` and `star http 3000 --server ws://localhost:8443 --token TOKEN` use the same connection settings.

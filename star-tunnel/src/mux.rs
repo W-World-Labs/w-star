@@ -1084,6 +1084,13 @@ async fn dispatch_inbound_frame(
         }
 
         FrameType::Control => match ControlMessage::decode(&frame.payload) {
+            Ok(ControlMessage::NewStream { stream_id, .. }) => {
+                if stream_id == 0 {
+                    return Err(TunnelError::ConnectionClosed);
+                }
+                // A TCP service can speak first, before either peer has sent DATA.
+                inbound_stream_entry(stream_id, outbound, accept_tx, state).await?;
+            }
             Ok(msg) => {
                 control_tx
                     .try_send(msg)
