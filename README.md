@@ -68,6 +68,8 @@ Control-plane address selection prefers `--control` / `STAR_CONTROL_URL`, then `
 
 Direct tunnel commands (`star <port>`, `tcp`, `udp`, `tunnel`, and `http --server --token`) honor `--region`, including server URLs ending in `/ws`. The last explicit region option takes precedence over `star config set-region`. HTTP agent probing also uses the saved region when no option is supplied. Unknown or unavailable regions retain the direct-server fallback.
 
+`star p2p host` also sends the saved default region when no `--region` is supplied. An explicit region before or after the subcommand takes precedence.
+
 For control-plane tunnel commands, an explicit `--transport` takes precedence over `STAR_TRANSPORT`. When neither is set, `quick` uses `auto` (QUIC, then KCP when advertised, then WebSocket); other commands use WebSocket. `star quick --transport websocket` connects directly over WebSocket without attempting UDP transports first.
 
 ## Rust SDK

@@ -1214,9 +1214,14 @@ async fn main() -> anyhow::Result<()> {
                     fec_enabled: !no_fec,
                     stun_override: stun,
                 };
-                if let Err(e) =
-                    p2p::run_p2p_host(port, &control_url, &w_id_token, cli.region.as_deref(), opts)
-                        .await
+                if let Err(e) = p2p::run_p2p_host(
+                    port,
+                    &control_url,
+                    &w_id_token,
+                    cli.region.as_deref().or(saved.region.as_deref()),
+                    opts,
+                )
+                .await
                 {
                     eprintln!("P2P host failed: {e}");
                     std::process::exit(1);
