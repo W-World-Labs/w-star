@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -24,6 +25,14 @@ pub struct TunnelInfo {
     pub wid_sub: Option<String>,
     /// Durable control-plane tunnel id used for moderation revocation.
     pub control_tunnel_id: Option<i64>,
+    // Shared with the session so its cleanup cannot release a replacement claim.
+    superseded: Arc<AtomicBool>,
+}
+
+impl TunnelInfo {
+    pub fn is_superseded(&self) -> bool {
+        self.superseded.load(Ordering::Acquire)
+    }
 }
 
 pub struct TunnelEntry {
@@ -121,14 +130,16 @@ impl AgentRegistry {
                 // contract: a client never silently lands on a random subdomain
                 // just because a stale/older session is still holding its domain.
                 //
-                // The evicted old session is simply removed from the registry — its
-                // routing is reassigned immediately. The orphaned ws handler is
-                // harmless and expires on its own (no async signaling needed here).
+                // Mark the old session before closing it, so its cleanup cannot
+                // release the claim now owned by this replacement.
                 let sub = match requested_subdomain.filter(|s| !s.is_empty()) {
                     Some(sub) => {
                         let sub = sub.to_ascii_lowercase();
-                        if let Some(old_id) = routes.subdomain_index.get(&sub).cloned() {
-                            routes.remove(&old_id);
+                        if let Some(old_id) = routes.subdomain_index.get(&sub).cloned()
+                            && let Some(old) = routes.remove(&old_id)
+                        {
+                            old.info.superseded.store(true, Ordering::Release);
+                            old.mux.request_shutdown();
                         }
                         sub
                     }
@@ -158,6 +169,7 @@ impl AgentRegistry {
             link_stats: None,
             wid_sub,
             control_tunnel_id,
+            superseded: Arc::new(AtomicBool::new(false)),
         };
 
         if let Some(ref sub) = subdomain {

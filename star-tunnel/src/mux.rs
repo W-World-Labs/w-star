@@ -807,9 +807,14 @@ impl Multiplexer {
         self.outbound.send_priority(Frame::heartbeat()).await
     }
 
+    /// Request shutdown of the multiplexer and all streams without waiting for I/O.
+    pub fn request_shutdown(&self) {
+        self.shutdown.notify_one();
+    }
+
     /// Shut down the multiplexer, closing all streams.
     pub async fn shutdown(&self) {
-        self.shutdown.notify_one();
+        self.request_shutdown();
     }
 
     /// Number of active streams.

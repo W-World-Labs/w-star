@@ -960,7 +960,7 @@ async fn handle_tunnel_session(
     };
 
     registry.remove(&tunnel_id);
-    if authority_enabled {
+    if authority_enabled && !info.is_superseded() {
         let release_operation = state
             .telemetry
             .operation("agent.subdomain_release", traceparent);
