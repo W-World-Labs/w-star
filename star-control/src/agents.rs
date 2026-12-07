@@ -32,6 +32,14 @@ pub struct AgentNode {
     pub quic_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kcp_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stun_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isp: Option<String>,
+    #[serde(default)]
+    pub active_tunnels: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_rtt_p99_ms: Option<f32>,
     #[serde(skip)]
     pub last_heartbeat: Option<Instant>,
 }
@@ -45,11 +53,28 @@ pub fn sha256_hex(s: &str) -> String {
     w_crypto::sha256_hex_str(s)
 }
 
-/// Control plane state: registry of online agents.
+/// Pending owner-initiated remote connect invite waiting for a machine host's next heartbeat.
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingMachineConnect {
+    pub session_id: String,
+    pub session_token: String,
+    pub stun_servers: Vec<String>,
+    pub relay_ws_url: Option<String>,
+    pub relay_quic_url: Option<String>,
+    pub relay_kcp_url: Option<String>,
+    #[serde(skip)]
+    pub created_at: Instant,
+}
+
+/// Control plane state: registry of online agents + P2P signaling hub + machine wakeups.
 pub struct ControlPlane {
     agents: DashMap<String, AgentNode>,
     /// Optional debug bearer accepted on agent endpoints when set (legacy/offline).
     auth_token: Option<String>,
+    /// Bounded in-memory P2P NAT rendezvous hub.
+    pub p2p: crate::p2p::P2pSignalingHub,
+    /// Pending connect invitations keyed by `machine_id` (60s TTL).
+    pending_machine_connects: DashMap<String, PendingMachineConnect>,
 }
 
 impl ControlPlane {
@@ -57,6 +82,24 @@ impl ControlPlane {
         Self {
             agents: DashMap::new(),
             auth_token,
+            p2p: crate::p2p::P2pSignalingHub::new(),
+            pending_machine_connects: DashMap::new(),
+        }
+    }
+
+    pub fn queue_machine_connect(&self, machine_id: String, invite: PendingMachineConnect) {
+        let now = Instant::now();
+        self.pending_machine_connects
+            .retain(|_, v| now.duration_since(v.created_at) < Duration::from_secs(60));
+        self.pending_machine_connects.insert(machine_id, invite);
+    }
+
+    pub fn take_machine_connect(&self, machine_id: &str) -> Option<PendingMachineConnect> {
+        let (_, invite) = self.pending_machine_connects.remove(machine_id)?;
+        if Instant::now().duration_since(invite.created_at) < Duration::from_secs(60) {
+            Some(invite)
+        } else {
+            None
         }
     }
 
@@ -71,10 +114,25 @@ impl ControlPlane {
         self.agents.insert(agent.agent_id.clone(), agent);
     }
 
-    /// Refresh liveness for an already-registered agent.
+    /// Refresh liveness and load telemetry for an already-registered agent.
     pub fn heartbeat(&self, agent_id: &str) -> bool {
+        self.heartbeat_with_load(agent_id, None, None)
+    }
+
+    pub fn heartbeat_with_load(
+        &self,
+        agent_id: &str,
+        active_tunnels: Option<u32>,
+        avg_rtt_p99_ms: Option<f32>,
+    ) -> bool {
         if let Some(mut entry) = self.agents.get_mut(agent_id) {
             entry.last_heartbeat = Some(Instant::now());
+            if let Some(count) = active_tunnels {
+                entry.active_tunnels = count;
+            }
+            if let Some(p99) = avg_rtt_p99_ms {
+                entry.avg_rtt_p99_ms = Some(p99);
+            }
             true
         } else {
             false
@@ -120,6 +178,36 @@ impl ControlPlane {
             .find(|a| a.agent_id == agent_id)
     }
 
+    /// Select the healthiest online agent using a latency/capability/load score
+    /// instead of arbitrary DashMap iteration order.
+    ///
+    /// When `preferred_region` is provided and matches one or more online agents
+    /// (by `region` or `agent_id`), selection is scoped to that pool first.
+    pub fn select_best_agent(&self, preferred_region: Option<&str>) -> Option<AgentNode> {
+        let online = self.list_online_agents();
+        if online.is_empty() {
+            return None;
+        }
+        let pool: Vec<AgentNode> = match preferred_region.filter(|r| !r.is_empty() && *r != "auto")
+        {
+            Some(pref) => {
+                let matched: Vec<AgentNode> = online
+                    .iter()
+                    .filter(|a| a.region.eq_ignore_ascii_case(pref) || a.agent_id == pref)
+                    .cloned()
+                    .collect();
+                if matched.is_empty() { online } else { matched }
+            }
+            None => online,
+        };
+        let now = Instant::now();
+        pool.into_iter().min_by(|a, b| {
+            agent_selection_score(a, now)
+                .total_cmp(&agent_selection_score(b, now))
+                .then_with(|| a.agent_id.cmp(&b.agent_id))
+        })
+    }
+
     /// Optional legacy/offline debug bearer check (only when `auth_token` is set).
     pub fn debug_token_ok(&self, headers: &HeaderMap) -> bool {
         match &self.auth_token {
@@ -127,6 +215,26 @@ impl ControlPlane {
             None => false,
         }
     }
+}
+
+/// Compute a lower-is-better scheduling score for an online agent.
+/// Prefers QUIC/KCP-capable nodes, lower active tunnel load, lower reported P99 RTT,
+/// and fresher heartbeats.
+fn agent_selection_score(agent: &AgentNode, now: Instant) -> f32 {
+    let transport_penalty = if agent.quic_url.is_some() {
+        0.0
+    } else if agent.kcp_url.is_some() {
+        15.0
+    } else {
+        35.0
+    };
+    let load_penalty = agent.active_tunnels as f32 * 2.0;
+    let rtt_penalty = agent.avg_rtt_p99_ms.unwrap_or(50.0);
+    let staleness_penalty = agent
+        .last_heartbeat
+        .map(|t| now.duration_since(t).as_secs_f32() * 0.5)
+        .unwrap_or(30.0);
+    transport_penalty + load_penalty + rtt_penalty + staleness_penalty
 }
 
 /// Extract a `Bearer <token>` value from request headers.
@@ -287,6 +395,10 @@ pub struct RegisterAgentRequest {
     pub quic_url: Option<String>,
     #[serde(default)]
     pub kcp_url: Option<String>,
+    #[serde(default)]
+    pub stun_url: Option<String>,
+    #[serde(default)]
+    pub isp: Option<String>,
 }
 
 /// Public alias for the agent enrollment-token bearer check (used by other
@@ -331,6 +443,10 @@ pub async fn handle_register_agent(
         tcp_url: body.tcp_url,
         quic_url: body.quic_url,
         kcp_url: body.kcp_url,
+        stun_url: body.stun_url,
+        isp: body.isp,
+        active_tunnels: 0,
+        avg_rtt_p99_ms: None,
         last_heartbeat: None,
     });
     let now = crate::auth::now_secs_pub();
@@ -348,6 +464,10 @@ pub struct HeartbeatRequest {
     pub active_subdomains: Vec<String>,
     #[serde(default)]
     pub active_tunnel_ids: Vec<i64>,
+    #[serde(default)]
+    pub active_tunnels: Option<u32>,
+    #[serde(default)]
+    pub avg_rtt_p99_ms: Option<f32>,
 }
 
 /// POST /v1/control/heartbeat — agent liveness + active-tunnel report.
@@ -363,7 +483,11 @@ pub async fn handle_heartbeat_agent(
         )
             .into_response();
     }
-    st.cp.heartbeat(&body.agent_id);
+    let active_tunnels = body
+        .active_tunnels
+        .or(Some(body.active_subdomains.len() as u32));
+    st.cp
+        .heartbeat_with_load(&body.agent_id, active_tunnels, body.avg_rtt_p99_ms);
     let now = crate::auth::now_secs_pub();
     let _ = st
         .db
@@ -533,6 +657,10 @@ pub async fn handle_list_regions(State(st): State<WebState>) -> impl IntoRespons
                 "tcp_url": a.tcp_url,
                 "quic_url": a.quic_url,
                 "kcp_url": a.kcp_url,
+                "stun_url": a.stun_url,
+                "isp": a.isp,
+                "active_tunnels": a.active_tunnels,
+                "avg_rtt_p99_ms": a.avg_rtt_p99_ms,
                 "status": "online",
             })
         })
@@ -572,5 +700,58 @@ mod tests {
             sha256_hex("ent_sample"),
             "c3753eee6629e4eee561962a44d80cfed867e1620d96b44e582bbc0b36eb8bdf"
         );
+    }
+
+    #[test]
+    fn select_best_agent_prefers_quic_low_load_and_low_p99() {
+        let cp = ControlPlane::new(None);
+        cp.register_agent(AgentNode {
+            agent_id: "ws-heavy".into(),
+            region: "cn-east".into(),
+            l2_domain: "a.example".into(),
+            ws_url: "wss://a.example".into(),
+            tcp_url: None,
+            quic_url: None,
+            kcp_url: None,
+            stun_url: None,
+            isp: Some("ct".into()),
+            active_tunnels: 50,
+            avg_rtt_p99_ms: Some(120.0),
+            last_heartbeat: None,
+        });
+        cp.register_agent(AgentNode {
+            agent_id: "quic-fast".into(),
+            region: "cn-east".into(),
+            l2_domain: "b.example".into(),
+            ws_url: "wss://b.example".into(),
+            tcp_url: None,
+            quic_url: Some("quic://b.example:8844".into()),
+            kcp_url: None,
+            stun_url: None,
+            isp: Some("bgp".into()),
+            active_tunnels: 5,
+            avg_rtt_p99_ms: Some(18.0),
+            last_heartbeat: None,
+        });
+        cp.register_agent(AgentNode {
+            agent_id: "us-west-1".into(),
+            region: "us-west".into(),
+            l2_domain: "c.example".into(),
+            ws_url: "wss://c.example".into(),
+            tcp_url: None,
+            quic_url: Some("quic://c.example:8844".into()),
+            kcp_url: None,
+            stun_url: None,
+            isp: None,
+            active_tunnels: 1,
+            avg_rtt_p99_ms: Some(15.0),
+            last_heartbeat: None,
+        });
+
+        let best = cp.select_best_agent(Some("cn-east")).unwrap();
+        assert_eq!(best.agent_id, "quic-fast");
+
+        let global_best = cp.select_best_agent(None).unwrap();
+        assert_eq!(global_best.agent_id, "us-west-1");
     }
 }

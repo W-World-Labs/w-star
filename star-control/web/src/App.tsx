@@ -5,6 +5,7 @@ import Protected from "./components/Protected";
 const Login = lazy(() => import("./pages/Login"));
 const Dashboard = lazy(() => import("./pages/Dashboard"));
 const Tunnels = lazy(() => import("./pages/Tunnels"));
+const Machines = lazy(() => import("./pages/Machines"));
 const Quick = lazy(() => import("./pages/Quick"));
 const Report = lazy(() => import("./pages/Report"));
 const Moderation = lazy(() => import("./pages/Moderation"));
@@ -28,6 +29,7 @@ export default function App() {
           <Route element={<Protected />}>
             <Route path="/" element={<Dashboard />} />
             <Route path="/tunnels" element={<Tunnels />} />
+            <Route path="/machines" element={<Machines />} />
             <Route path="/moderation" element={<Moderation />} />
           </Route>
           <Route path="*" element={<Navigate to="/" replace />} />

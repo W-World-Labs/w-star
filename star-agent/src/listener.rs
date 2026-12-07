@@ -85,4 +85,8 @@ impl Transport for WsTransport {
         self.alive = false;
         Ok(())
     }
+
+    fn transport_name(&self) -> &'static str {
+        "ws"
+    }
 }

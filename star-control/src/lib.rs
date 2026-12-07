@@ -6,9 +6,11 @@ pub mod config;
 pub mod db;
 pub mod moderation;
 pub mod openapi;
+pub mod p2p;
 pub mod routes;
 pub mod web_audit;
 pub mod web_connect;
+pub mod web_machines;
 pub mod web_tunnels;
 pub mod widauth;
 

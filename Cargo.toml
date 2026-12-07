@@ -8,7 +8,7 @@ members = [
     "star-client",
     "star-sdk",
 ]
-exclude = ["vendor"]
+exclude = ["vendor", "star-remote"]
 resolver = "2"
 
 [workspace.package]

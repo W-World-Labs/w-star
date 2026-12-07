@@ -81,7 +81,7 @@ pub async fn create(
     // `agent_id` empty or "auto" → pick the first online agent. Otherwise
     // require an exact match against a known online agent.
     let agent = if body.agent_id.is_empty() || body.agent_id == "auto" {
-        st.cp.list_online_agents().into_iter().next()
+        st.cp.select_best_agent(None)
     } else {
         st.cp.find_agent(&body.agent_id)
     };
@@ -291,7 +291,7 @@ pub async fn consume_setup(
     if expires_at <= now {
         return (StatusCode::GONE, "setup code expired").into_response();
     }
-    let agent = match st.cp.list_online_agents().into_iter().next() {
+    let agent = match st.cp.select_best_agent(None) {
         Some(agent) => agent,
         None => return (StatusCode::SERVICE_UNAVAILABLE, "no online Star agent").into_response(),
     };
@@ -429,7 +429,7 @@ pub async fn create_temp(
     }
 
     let agent = if body.agent_id.is_empty() || body.agent_id == "auto" {
-        st.cp.list_online_agents().into_iter().next()
+        st.cp.select_best_agent(None)
     } else {
         st.cp.find_agent(&body.agent_id)
     };

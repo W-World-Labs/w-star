@@ -6,6 +6,8 @@ use tracing_subscriber::EnvFilter;
 mod config;
 mod fileserver;
 mod login;
+mod machines;
+mod p2p;
 mod tunnel;
 mod ws_transport;
 
@@ -49,15 +51,26 @@ struct Cli {
     #[arg(long)]
     subdomain: Option<String>,
 
-    /// Physical tunnel transport selected from the control-plane agent endpoints
+    /// Physical tunnel transport selected from the control-plane agent endpoints.
+    /// `auto` prefers QUIC -> KCP -> WebSocket with automatic fallback on UDP blocks.
     #[arg(
         long,
         env = "STAR_TRANSPORT",
         default_value = "websocket",
-        value_parser = ["websocket", "tcp", "quic", "kcp"],
+        value_parser = ["auto", "websocket", "tcp", "quic", "kcp"],
         global = true
     )]
     transport: String,
+
+    /// Output format: `text` for human banners, `json` for single-line machine/agent output on stdout.
+    #[arg(
+        long,
+        env = "STAR_OUTPUT",
+        default_value = "text",
+        value_parser = ["text", "json"],
+        global = true
+    )]
+    output: String,
 }
 
 #[derive(Subcommand)]
@@ -97,6 +110,15 @@ enum Commands {
         /// Prints claim_token once so you can bind it later after login.
         #[arg(long)]
         temp: bool,
+    },
+
+    /// One-command ephemeral HTTPS tunnel (no login; prefers QUIC -> KCP -> WSS; supports --output json)
+    Quick {
+        /// Local port to expose
+        port: u16,
+        /// Control-plane base URL (defaults to STAR_CONTROL_URL or https://star.myfastools.com)
+        #[arg(long, env = "STAR_CONTROL_URL")]
+        control: Option<String>,
     },
 
     /// Host a directory as a web file manager + WebDAV, tunneled out
@@ -184,6 +206,117 @@ enum Commands {
         #[arg(long, env = "STAR_SERVER_URL")]
         server: Option<String>,
     },
+
+    /// Probe all online agents and print ranked RTT / P99 / Jitter / capability metrics
+    Probe {
+        #[arg(long, env = "STAR_CONTROL_URL")]
+        control: Option<String>,
+        #[arg(long, env = "STAR_SERVER_URL")]
+        server: Option<String>,
+        /// Number of probe samples per agent (default 5)
+        #[arg(long, default_value_t = 5)]
+        samples: usize,
+    },
+
+    /// Establish a P2P-accelerated UDP tunnel (STUN + UDP hole punch + adaptive FEC/Pacing)
+    P2p {
+        #[command(subcommand)]
+        action: P2pAction,
+    },
+
+    /// Manage your own W-ID-bound remote machines (list, add, rename, remove, connect)
+    Machines {
+        #[command(subcommand)]
+        action: MachinesAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum MachinesAction {
+    /// List machines bound to your W-ID account
+    List {
+        #[arg(long, env = "STAR_CONTROL_URL")]
+        control: Option<String>,
+    },
+    /// Bind a new machine and mint a one-time host token
+    Add {
+        /// Human-friendly machine name (e.g. "Home RTX4090")
+        name: String,
+        #[arg(long, env = "STAR_CONTROL_URL")]
+        control: Option<String>,
+    },
+    /// Rename one of your bound machines
+    Rename {
+        machine_id: String,
+        new_name: String,
+        #[arg(long, env = "STAR_CONTROL_URL")]
+        control: Option<String>,
+    },
+    /// Unbind a machine and immediately revoke its host token
+    Remove {
+        machine_id: String,
+        #[arg(long, env = "STAR_CONTROL_URL")]
+        control: Option<String>,
+    },
+    /// Initiate a remote session to one of your online machines
+    Connect {
+        machine_id: String,
+        #[arg(long, default_value_t = 47998)]
+        listen_port: u16,
+        /// Immediately join & punch UDP hole instead of only printing the join command
+        #[arg(long)]
+        join: bool,
+        #[arg(long, env = "STAR_CONTROL_URL")]
+        control: Option<String>,
+        #[arg(long, default_value_t = 25)]
+        bitrate_mbps: u64,
+        #[arg(long)]
+        no_fec: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum P2pAction {
+    /// Host a local UDP service (e.g. Sunshine / Moonlight / game stream) over direct P2P
+    Host {
+        /// Local UDP port to accelerate
+        port: u16,
+        #[arg(long, env = "STAR_CONTROL_URL")]
+        control: Option<String>,
+        #[arg(long, short)]
+        region: Option<String>,
+        /// Optional STUN reflector override (`host:port` or `udp://host:port`)
+        #[arg(long)]
+        stun: Option<String>,
+        /// Target pacing bitrate ceiling in Mbps (0 disables pacing)
+        #[arg(long, default_value_t = 25)]
+        bitrate_mbps: u64,
+        /// Disable XOR FEC redundancy
+        #[arg(long)]
+        no_fec: bool,
+    },
+    /// Join a hosted P2P UDP session and expose it on a local UDP port
+    Join {
+        /// Session ID printed by `star p2p host`
+        session_id: String,
+        /// 32-hex session token printed by `star p2p host`
+        #[arg(long)]
+        session_token: String,
+        /// Local UDP listen port to expose for the client app
+        #[arg(long, default_value_t = 47998)]
+        listen_port: u16,
+        #[arg(long, env = "STAR_CONTROL_URL")]
+        control: Option<String>,
+        /// Optional STUN reflector override (`host:port` or `udp://host:port`)
+        #[arg(long)]
+        stun: Option<String>,
+        /// Target pacing bitrate ceiling in Mbps (0 disables pacing)
+        #[arg(long, default_value_t = 25)]
+        bitrate_mbps: u64,
+        /// Disable XOR FEC redundancy
+        #[arg(long)]
+        no_fec: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -205,7 +338,7 @@ struct TunnelRequest<'a> {
     protocol: &'a str,
 }
 
-/// POST /v1/tunnels to the control plane; returns (ws_url, authtoken).
+/// POST /v1/tunnels to the control plane; returns (candidate_endpoints, authtoken, subdomain).
 async fn request_tunnel_token(
     control_url: &str,
     w_id_token: &str,
@@ -213,7 +346,7 @@ async fn request_tunnel_token(
     agent_id: Option<&str>,
     protocol: &str,
     transport: &str,
-) -> anyhow::Result<(String, String, Option<String>)> {
+) -> anyhow::Result<(Vec<String>, String, Option<String>)> {
     let http = reqwest::Client::new();
     let url = format!("{}/v1/tunnels", control_url.trim_end_matches('/'));
     let body = TunnelRequest {
@@ -259,8 +392,7 @@ async fn request_tunnel_token(
         .get("kcp_url")
         .and_then(|v| v.as_str())
         .filter(|value| !value.is_empty());
-    let endpoint =
-        choose_transport_endpoint(&ws_url, tcp_url, quic_url, kcp_url, transport)?.to_string();
+    let endpoints = choose_transport_candidates(&ws_url, tcp_url, quic_url, kcp_url, transport)?;
     // Canonical subdomain assigned by control (fall back to tunnel.subdomain).
     let canonical_subdomain = raw
         .get("subdomain")
@@ -273,7 +405,71 @@ async fn request_tunnel_token(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
-    Ok((endpoint, authtoken, canonical_subdomain))
+    Ok((endpoints, authtoken, canonical_subdomain))
+}
+
+/// Concurrently probe online agents from `GET /v1/regions` via `/v1/probe`
+/// and return the lowest-latency healthy `agent_id`, if multiple agents exist.
+async fn probe_best_agent(control_url: &str, region_filter: Option<&str>) -> Option<String> {
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1500))
+        .build()
+        .ok()?;
+    let url = format!("{}/v1/regions", control_url.trim_end_matches('/'));
+    let body: serde_json::Value = http.get(&url).send().await.ok()?.json().await.ok()?;
+    let regions = body.get("regions")?.as_array()?;
+    let mut candidates: Vec<(String, String)> = regions
+        .iter()
+        .filter_map(|r| {
+            let agent_id = r.get("agent_id")?.as_str()?.to_string();
+            let region = r.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(filter) = region_filter
+                && !filter.is_empty()
+                && filter != "auto"
+                && !region.eq_ignore_ascii_case(filter)
+            {
+                return None;
+            }
+            let ws_url = r.get("ws_url")?.as_str()?;
+            let probe_base = ws_to_http(ws_url);
+            let probe_url = format!("{}/v1/probe", probe_base.trim_end_matches('/'));
+            Some((agent_id, probe_url))
+        })
+        .collect();
+
+    if candidates.len() <= 1 {
+        return candidates.pop().map(|(id, _)| id);
+    }
+
+    let mut handles = Vec::with_capacity(candidates.len());
+    for (agent_id, probe_url) in candidates {
+        let client = http.clone();
+        handles.push(tokio::spawn(async move {
+            let mut best_ms: Option<f32> = None;
+            for _ in 0..2 {
+                let start = std::time::Instant::now();
+                if let Ok(resp) = client.get(&probe_url).send().await
+                    && resp.status().is_success()
+                {
+                    let ms = start.elapsed().as_secs_f32() * 1000.0;
+                    best_ms = Some(best_ms.map_or(ms, |prev| prev.min(ms)));
+                }
+            }
+            best_ms.map(|ms| (agent_id, ms))
+        }));
+    }
+
+    let mut scored = Vec::new();
+    for h in handles {
+        if let Ok(Some(item)) = h.await {
+            scored.push(item);
+        }
+    }
+    scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+    scored.first().map(|(id, ms)| {
+        tracing::info!(agent_id = %id, probe_rtt_ms = *ms, "probed lowest-latency agent");
+        id.clone()
+    })
 }
 
 // ─── connect-token path (start.sh / per-tunnel token) ───────────────────────
@@ -484,7 +680,10 @@ async fn request_temp_tunnel(control_url: &str) -> anyhow::Result<TempTunnelInfo
 
 /// POST /v1/connect to the control plane with a per-tunnel connect token.
 /// Returns the resolved `{ ws_url, subdomain }`. No W-ID / session required.
-async fn resolve_connect_token(control_url: &str, token: &str) -> anyhow::Result<ConnectInfo> {
+pub(crate) async fn resolve_connect_token(
+    control_url: &str,
+    token: &str,
+) -> anyhow::Result<ConnectInfo> {
     let http = reqwest::Client::new();
     let url = format!("{}/v1/connect", control_url.trim_end_matches('/'));
     let resp = http
@@ -521,7 +720,7 @@ pub(crate) async fn connect_tunnel(
     on_connected: impl FnOnce(&ConnectInfo),
 ) -> anyhow::Result<()> {
     let info = resolve_connect_token(control, token).await?;
-    let endpoint = choose_transport_endpoint(
+    let endpoints = choose_transport_candidates(
         &info.ws_url,
         info.tcp_url.as_deref(),
         info.quic_url.as_deref(),
@@ -529,15 +728,42 @@ pub(crate) async fn connect_tunnel(
         transport,
     )?;
     on_connected(&info);
-    tunnel::run_tunnel(
+    tunnel::run_tunnel_with_candidates(
         port,
         star_proto::message::TunnelProtocol::Http,
-        endpoint,
+        &endpoints,
         Some(token),
         Some(&info.subdomain),
+        Some(tunnel::RefreshTarget {
+            control_url: control.to_string(),
+            auth_token: token.to_string(),
+            transport: transport.to_string(),
+        }),
     )
     .await;
     Ok(())
+}
+
+pub(crate) fn choose_transport_candidates(
+    ws_url: &str,
+    tcp_url: Option<&str>,
+    quic_url: Option<&str>,
+    kcp_url: Option<&str>,
+    transport: &str,
+) -> anyhow::Result<Vec<String>> {
+    if transport == "auto" {
+        let mut out = Vec::with_capacity(3);
+        if let Some(q) = quic_url {
+            out.push(q.to_string());
+        }
+        if let Some(k) = kcp_url {
+            out.push(k.to_string());
+        }
+        out.push(ws_url.to_string());
+        return Ok(out);
+    }
+    let endpoint = choose_transport_endpoint(ws_url, tcp_url, quic_url, kcp_url, transport)?;
+    Ok(vec![endpoint.to_string()])
 }
 
 fn choose_transport_endpoint<'a>(
@@ -548,6 +774,7 @@ fn choose_transport_endpoint<'a>(
     transport: &str,
 ) -> anyhow::Result<&'a str> {
     match transport {
+        "auto" => Ok(quic_url.or(kcp_url).unwrap_or(ws_url)),
         "websocket" | "ws" => Ok(ws_url),
         "tcp" => tcp_url
             .ok_or_else(|| anyhow::anyhow!("selected agent does not advertise raw TCP transport")),
@@ -578,6 +805,11 @@ async fn main() {
     let cli = Cli::parse();
     let saved = config::StarConfig::load();
     let transport = cli.transport.clone();
+    let output_format = if cli.output == "json" {
+        tunnel::OutputFormat::Json
+    } else {
+        tunnel::OutputFormat::Text
+    };
 
     // Bare `star <port>` shortcut → tcp tunnel (debug mode)
     if let Some(port) = cli.port {
@@ -650,38 +882,51 @@ async fn main() {
                             std::process::exit(1);
                         }
                     };
-                    eprintln!();
-                    eprintln!("Temporary tunnel created (no account)");
-                    if let Some(url) = &info.public_url {
-                        eprintln!("  Public URL : {}", url);
+                    if output_format == tunnel::OutputFormat::Text {
+                        eprintln!();
+                        eprintln!("Temporary tunnel created (no account)");
+                        if let Some(url) = &info.public_url {
+                            eprintln!("  Public URL : {}", url);
+                        }
+                        if let Some(exp) = &info.expires_at {
+                            eprintln!("  Expires    : {}", exp);
+                        }
+                        if let Some(claim) = &info.claim_token {
+                            eprintln!("  Claim token: {}  (save once — claim after login)", claim);
+                        }
+                        eprintln!("  Control    : {}", control_url);
+                        eprintln!();
                     }
-                    if let Some(exp) = &info.expires_at {
-                        eprintln!("  Expires    : {}", exp);
-                    }
-                    if let Some(claim) = &info.claim_token {
-                        eprintln!("  Claim token: {}  (save once — claim after login)", claim);
-                    }
-                    eprintln!("  Control    : {}", control_url);
-                    eprintln!();
-                    let endpoint = match choose_transport_endpoint(
+                    let endpoints = match choose_transport_candidates(
                         &info.ws_url,
                         info.tcp_url.as_deref(),
                         info.quic_url.as_deref(),
                         info.kcp_url.as_deref(),
                         &transport,
                     ) {
-                        Ok(endpoint) => endpoint,
+                        Ok(endpoints) => endpoints,
                         Err(error) => {
                             eprintln!("Failed to select tunnel transport: {error}");
                             std::process::exit(1);
                         }
                     };
-                    tunnel::run_tunnel(
+                    tunnel::run_tunnel_with_options(
                         port,
                         star_proto::message::TunnelProtocol::Http,
-                        endpoint,
+                        &endpoints,
                         Some(&info.authtoken),
                         info.subdomain.as_deref().or(subdomain.as_deref()),
+                        Some(tunnel::RefreshTarget {
+                            control_url: control_url.clone(),
+                            auth_token: info.authtoken.clone(),
+                            transport: transport.clone(),
+                        }),
+                        tunnel::TunnelBannerMeta {
+                            output: output_format,
+                            claim_token: info.claim_token.clone(),
+                            expires_at: info.expires_at.clone(),
+                            is_temporary: true,
+                        },
                     )
                     .await;
                     return;
@@ -698,15 +943,15 @@ async fn main() {
                 std::process::exit(1);
             });
 
-            // Pick region / agent
-            let effective_agent_id = agent_id.unwrap_or_else(|| {
-                region
-                    .as_deref()
-                    .map(|r| r.to_string())
-                    .unwrap_or_else(|| "auto".to_string())
-            });
+            // Pick region / agent (probe lowest-latency agent when auto-selecting)
+            let effective_agent_id = match agent_id {
+                Some(id) if !id.is_empty() && id != "auto" => id,
+                _ => probe_best_agent(&control_url, region.as_deref())
+                    .await
+                    .unwrap_or_else(|| "auto".to_string()),
+            };
 
-            let (ws_url, authtoken, canonical_subdomain) = match request_tunnel_token(
+            let (endpoints, authtoken, canonical_subdomain) = match request_tunnel_token(
                 &control_url,
                 &w_id_token,
                 subdomain.as_deref(),
@@ -726,12 +971,75 @@ async fn main() {
             // Use the authoritative subdomain returned by control (not the raw arg).
             let register_subdomain = canonical_subdomain.or_else(|| subdomain.clone());
 
-            tunnel::run_tunnel(
+            tunnel::run_tunnel_with_options(
                 port,
                 star_proto::message::TunnelProtocol::Http,
-                &ws_url,
+                &endpoints,
                 Some(&authtoken),
                 register_subdomain.as_deref(),
+                Some(tunnel::RefreshTarget {
+                    control_url: control_url.clone(),
+                    auth_token: authtoken.clone(),
+                    transport: transport.clone(),
+                }),
+                tunnel::TunnelBannerMeta {
+                    output: output_format,
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+
+        // ── star quick ──────────────────────────────────────────────────
+        Some(Commands::Quick { port, control }) => {
+            let control_url = control
+                .or_else(|| saved.control_url.clone())
+                .or_else(|| std::env::var("STAR_CONTROL_URL").ok())
+                .unwrap_or_else(|| DEFAULT_CONTROL_URL.to_string());
+            let info = match request_temp_tunnel(&control_url).await {
+                Ok(i) => i,
+                Err(e) => {
+                    eprintln!("Failed to create quick tunnel: {e}");
+                    std::process::exit(1);
+                }
+            };
+            // `star quick` defaults to `auto` (QUIC -> KCP -> WSS) unless explicitly overridden.
+            let effective_transport =
+                if transport == "websocket" && std::env::var("STAR_TRANSPORT").is_err() {
+                    "auto"
+                } else {
+                    transport.as_str()
+                };
+            let endpoints = match choose_transport_candidates(
+                &info.ws_url,
+                info.tcp_url.as_deref(),
+                info.quic_url.as_deref(),
+                info.kcp_url.as_deref(),
+                effective_transport,
+            ) {
+                Ok(endpoints) => endpoints,
+                Err(error) => {
+                    eprintln!("Failed to select tunnel transport: {error}");
+                    std::process::exit(1);
+                }
+            };
+            tunnel::run_tunnel_with_options(
+                port,
+                star_proto::message::TunnelProtocol::Http,
+                &endpoints,
+                Some(&info.authtoken),
+                info.subdomain.as_deref(),
+                Some(tunnel::RefreshTarget {
+                    control_url: control_url.clone(),
+                    auth_token: info.authtoken.clone(),
+                    transport: effective_transport.to_string(),
+                }),
+                tunnel::TunnelBannerMeta {
+                    output: output_format,
+                    claim_token: info.claim_token.clone(),
+                    expires_at: info.expires_at.clone(),
+                    is_temporary: true,
+                },
             )
             .await;
         }
@@ -888,6 +1196,145 @@ async fn main() {
             }
         }
 
+        // ── star probe ──────────────────────────────────────────────────
+        Some(Commands::Probe {
+            control,
+            server,
+            samples,
+        }) => {
+            let base = effective_http_server(control, server, &saved);
+            if let Err(e) = p2p::run_probe(&base, samples).await {
+                eprintln!("Probe failed: {e}");
+                std::process::exit(1);
+            }
+        }
+
+        // ── star p2p ────────────────────────────────────────────────────
+        Some(Commands::P2p { action }) => match action {
+            P2pAction::Host {
+                port,
+                control,
+                region,
+                stun,
+                bitrate_mbps,
+                no_fec,
+            } => {
+                let control_url = control
+                    .or_else(|| saved.control_url.clone())
+                    .or_else(|| std::env::var("STAR_CONTROL_URL").ok())
+                    .unwrap_or_else(|| DEFAULT_CONTROL_URL.to_string());
+                let w_id_token = login::load_token().unwrap_or_else(|| {
+                    eprintln!("Not logged in. Run `star login` first.");
+                    std::process::exit(1);
+                });
+                let opts = p2p::P2pBridgeOptions {
+                    bitrate_mbps,
+                    fec_enabled: !no_fec,
+                    stun_override: stun,
+                };
+                if let Err(e) =
+                    p2p::run_p2p_host(port, &control_url, &w_id_token, region.as_deref(), opts)
+                        .await
+                {
+                    eprintln!("P2P host failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+            P2pAction::Join {
+                session_id,
+                session_token,
+                listen_port,
+                control,
+                stun,
+                bitrate_mbps,
+                no_fec,
+            } => {
+                let control_url = control
+                    .or_else(|| saved.control_url.clone())
+                    .or_else(|| std::env::var("STAR_CONTROL_URL").ok())
+                    .unwrap_or_else(|| DEFAULT_CONTROL_URL.to_string());
+                let opts = p2p::P2pBridgeOptions {
+                    bitrate_mbps,
+                    fec_enabled: !no_fec,
+                    stun_override: stun,
+                };
+                if let Err(e) =
+                    p2p::run_p2p_join(&session_id, &session_token, listen_port, &control_url, opts)
+                        .await
+                {
+                    eprintln!("P2P join failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        },
+
+        // ── star machines ───────────────────────────────────────────────
+        Some(Commands::Machines { action }) => {
+            let w_id_token = login::load_token().unwrap_or_else(|| {
+                eprintln!("Not logged in. Run `star login` first.");
+                std::process::exit(1);
+            });
+            let resolve_ctl = |arg: Option<String>| {
+                arg.or_else(|| saved.control_url.clone())
+                    .or_else(|| std::env::var("STAR_CONTROL_URL").ok())
+                    .unwrap_or_else(|| DEFAULT_CONTROL_URL.to_string())
+            };
+            let res = match action {
+                MachinesAction::List { control } => {
+                    machines::list_machines(&resolve_ctl(control), &w_id_token).await
+                }
+                MachinesAction::Add { name, control } => {
+                    machines::add_machine(&resolve_ctl(control), &w_id_token, &name).await
+                }
+                MachinesAction::Rename {
+                    machine_id,
+                    new_name,
+                    control,
+                } => {
+                    machines::rename_machine(
+                        &resolve_ctl(control),
+                        &w_id_token,
+                        &machine_id,
+                        &new_name,
+                    )
+                    .await
+                }
+                MachinesAction::Remove {
+                    machine_id,
+                    control,
+                } => {
+                    machines::remove_machine(&resolve_ctl(control), &w_id_token, &machine_id).await
+                }
+                MachinesAction::Connect {
+                    machine_id,
+                    listen_port,
+                    join,
+                    control,
+                    bitrate_mbps,
+                    no_fec,
+                } => {
+                    let opts = p2p::P2pBridgeOptions {
+                        bitrate_mbps,
+                        fec_enabled: !no_fec,
+                        stun_override: None,
+                    };
+                    machines::connect_machine(
+                        &resolve_ctl(control),
+                        &w_id_token,
+                        &machine_id,
+                        listen_port,
+                        join,
+                        opts,
+                    )
+                    .await
+                }
+            };
+            if let Err(e) = res {
+                eprintln!("Machines command failed: {e}");
+                std::process::exit(1);
+            }
+        }
+
         None => {
             print_usage();
             std::process::exit(1);
@@ -995,7 +1442,7 @@ fn effective_http_server(
         .unwrap_or_else(|| DEFAULT_CONTROL_URL.to_string())
 }
 
-fn ws_to_http(url: &str) -> String {
+pub(crate) fn ws_to_http(url: &str) -> String {
     url.replace("wss://", "https://")
         .replace("ws://", "http://")
 }
@@ -1218,5 +1665,30 @@ mod tests {
     fn parse_temp_tunnel_response_missing_fields() {
         let raw = serde_json::json!({ "public_url": "https://x" });
         assert!(parse_temp_tunnel_response(&raw).is_err());
+    }
+
+    #[test]
+    fn auto_transport_orders_quic_then_kcp_then_ws() {
+        let full = choose_transport_candidates(
+            "wss://node.example.com",
+            Some("tcp://node.example.com:8843"),
+            Some("quic://node.example.com:8844"),
+            Some("kcp://node.example.com:8845"),
+            "auto",
+        )
+        .unwrap();
+        assert_eq!(
+            full,
+            vec![
+                "quic://node.example.com:8844",
+                "kcp://node.example.com:8845",
+                "wss://node.example.com",
+            ]
+        );
+
+        let ws_only =
+            choose_transport_candidates("wss://node.example.com", None, None, None, "auto")
+                .unwrap();
+        assert_eq!(ws_only, vec!["wss://node.example.com"]);
     }
 }

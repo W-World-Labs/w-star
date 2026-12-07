@@ -58,6 +58,13 @@ pub struct AgentConfig {
     pub authority_bearer_token: Option<String>,
     /// Liveness timeout (secs) for the local tunnel expiry loop. Default 90.
     pub heartbeat_timeout_secs: u64,
+    /// Optional ISP/carrier tag (e.g. "bgp", "ct", "cu", "cm") advertised to control.
+    pub isp: Option<String>,
+    /// STAR_AGENT_STUN_LISTEN — optional UDP listen address for Star's lightweight
+    /// P2P public-address reflector. Empty disables the reflector.
+    pub listen_stun: Option<String>,
+    /// STAR_AGENT_ADVERTISE_STUN — public `udp://host:port` (or `host:port`) reflector address.
+    pub advertise_stun: Option<String>,
 }
 
 impl AgentConfig {
@@ -108,6 +115,9 @@ impl AgentConfig {
             heartbeat_timeout_secs: env_or("STAR_AGENT_HEARTBEAT_TIMEOUT", "90")
                 .parse()
                 .unwrap_or(90),
+            isp: optional_env("STAR_AGENT_ISP"),
+            listen_stun: optional_env("STAR_AGENT_STUN_LISTEN"),
+            advertise_stun: optional_env("STAR_AGENT_ADVERTISE_STUN"),
         }
     }
 }

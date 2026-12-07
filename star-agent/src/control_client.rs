@@ -16,6 +16,8 @@ pub struct AdvertisedTransports<'a> {
     pub tcp_url: Option<&'a str>,
     pub quic_url: Option<&'a str>,
     pub kcp_url: Option<&'a str>,
+    pub stun_url: Option<&'a str>,
+    pub isp: Option<&'a str>,
 }
 
 /// Response from `POST /v1/control/tunnels/verify`.
@@ -72,6 +74,8 @@ impl ControlClient {
                 "tcp_url": transports.tcp_url,
                 "quic_url": transports.quic_url,
                 "kcp_url": transports.kcp_url,
+                "stun_url": transports.stun_url,
+                "isp": transports.isp,
             }));
         if let Some(value) = traceparent {
             request = request.header("traceparent", value);
@@ -83,12 +87,14 @@ impl ControlClient {
             .unwrap_or(false)
     }
 
-    /// Send a heartbeat with the list of currently active HTTP subdomains.
+    /// Send a heartbeat with the list of currently active HTTP subdomains and load metrics.
     pub async fn heartbeat(
         &self,
         agent_id: &str,
         active_subdomains: &[String],
         active_tunnel_ids: &[i64],
+        active_tunnels: u32,
+        avg_rtt_p99_ms: Option<f32>,
         traceparent: Option<&str>,
     ) -> Result<HeartbeatResp, ()> {
         let mut request = self
@@ -99,6 +105,8 @@ impl ControlClient {
                 "agent_id": agent_id,
                 "active_subdomains": active_subdomains,
                 "active_tunnel_ids": active_tunnel_ids,
+                "active_tunnels": active_tunnels,
+                "avg_rtt_p99_ms": avg_rtt_p99_ms,
             }));
         if let Some(value) = traceparent {
             request = request.header("traceparent", value);

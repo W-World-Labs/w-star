@@ -638,12 +638,12 @@ async fn bridge_udp_peer(
         tokio::select! {
             maybe_payload = inbound.recv() => {
                 let Some(payload) = maybe_payload else { break };
-                if star_tunnel::datagram::write_datagram(&writer, &payload).await.is_err() {
+                if star_tunnel::datagram::send_udp_payload(&writer, payload).await.is_err() {
                     break;
                 }
                 idle.as_mut().reset(tokio::time::Instant::now() + UDP_PEER_IDLE_TIMEOUT);
             }
-            result = star_tunnel::datagram::read_datagram(&mut reader) => {
+            result = star_tunnel::datagram::recv_udp_payload(&mut reader) => {
                 match result {
                     Ok(Some(payload)) => {
                         if socket.send_to(&payload, peer).await.is_err() {

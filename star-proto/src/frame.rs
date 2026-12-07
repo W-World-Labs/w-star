@@ -12,6 +12,7 @@ pub enum FrameType {
     Data = 1,
     Heartbeat = 2,
     Close = 3,
+    Datagram = 4,
 }
 
 impl FrameType {
@@ -21,6 +22,7 @@ impl FrameType {
             1 => Ok(Self::Data),
             2 => Ok(Self::Heartbeat),
             3 => Ok(Self::Close),
+            4 => Ok(Self::Datagram),
             other => Err(ProtoError::UnknownFrameType(other)),
         }
     }
@@ -34,6 +36,8 @@ impl FrameFlags {
     pub const FIN: Self = Self(0x01);
     pub const ACK: Self = Self(0x02);
     pub const RST: Self = Self(0x04);
+    pub const PRIORITY_HIGH: Self = Self(0x08);
+    pub const UNRELIABLE: Self = Self(0x10);
 
     pub fn contains(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -71,6 +75,42 @@ pub struct Frame {
 
 impl Frame {
     pub fn new_data(stream_id: u32, payload: Bytes) -> Result<Self, ProtoError> {
+        Self::new_with(stream_id, FrameType::Data, FrameFlags::NONE, payload)
+    }
+
+    pub fn new_priority_data(stream_id: u32, payload: Bytes) -> Result<Self, ProtoError> {
+        Self::new_with(
+            stream_id,
+            FrameType::Data,
+            FrameFlags::PRIORITY_HIGH,
+            payload,
+        )
+    }
+
+    pub fn new_datagram(stream_id: u32, payload: Bytes) -> Result<Self, ProtoError> {
+        Self::new_with(
+            stream_id,
+            FrameType::Datagram,
+            FrameFlags::UNRELIABLE,
+            payload,
+        )
+    }
+
+    pub fn new_priority_datagram(stream_id: u32, payload: Bytes) -> Result<Self, ProtoError> {
+        Self::new_with(
+            stream_id,
+            FrameType::Datagram,
+            FrameFlags::UNRELIABLE | FrameFlags::PRIORITY_HIGH,
+            payload,
+        )
+    }
+
+    fn new_with(
+        stream_id: u32,
+        frame_type: FrameType,
+        flags: FrameFlags,
+        payload: Bytes,
+    ) -> Result<Self, ProtoError> {
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(ProtoError::PayloadTooLarge {
                 size: payload.len(),
@@ -80,12 +120,25 @@ impl Frame {
         Ok(Self {
             header: FrameHeader {
                 stream_id,
-                frame_type: FrameType::Data,
-                flags: FrameFlags::NONE,
+                frame_type,
+                flags,
                 length: payload.len() as u16,
             },
             payload,
         })
+    }
+
+    pub fn is_high_priority(&self) -> bool {
+        matches!(
+            self.header.frame_type,
+            FrameType::Control | FrameType::Heartbeat
+        ) || (self.header.frame_type == FrameType::Close && self.header.stream_id == 0)
+            || self.header.flags.contains(FrameFlags::PRIORITY_HIGH)
+    }
+
+    pub fn is_unreliable(&self) -> bool {
+        self.header.frame_type == FrameType::Datagram
+            || self.header.flags.contains(FrameFlags::UNRELIABLE)
     }
 
     pub fn new_control(payload: Bytes) -> Result<Self, ProtoError> {
@@ -219,5 +272,30 @@ mod tests {
         let frame = Frame::close(7);
         assert!(frame.header.flags.contains(FrameFlags::FIN));
         assert_eq!(frame.header.frame_type, FrameType::Close);
+        assert!(!frame.is_high_priority());
+        assert!(Frame::close(0).is_high_priority());
+    }
+
+    #[test]
+    fn roundtrip_datagram_and_priority_flags() {
+        let dgram = Frame::new_datagram(9, Bytes::from_static(b"udp-pkt")).unwrap();
+        assert!(dgram.is_unreliable());
+        assert!(!dgram.is_high_priority());
+
+        let mut buf = BytesMut::new();
+        dgram.encode(&mut buf);
+        let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+        assert_eq!(decoded.header.stream_id, 9);
+        assert_eq!(decoded.header.frame_type, FrameType::Datagram);
+        assert!(decoded.header.flags.contains(FrameFlags::UNRELIABLE));
+        assert_eq!(decoded.payload, Bytes::from_static(b"udp-pkt"));
+
+        let prio = Frame::new_priority_datagram(11, Bytes::from_static(b"hid")).unwrap();
+        assert!(prio.is_unreliable());
+        assert!(prio.is_high_priority());
+
+        let prio_data = Frame::new_priority_data(13, Bytes::from_static(b"ctrl")).unwrap();
+        assert!(!prio_data.is_unreliable());
+        assert!(prio_data.is_high_priority());
     }
 }

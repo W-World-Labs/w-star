@@ -170,6 +170,25 @@ pub struct ReviewScreenshot {
     pub created_at: i64,
 }
 
+/// A user-owned remote machine registered for low-latency remote access.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct Machine {
+    pub id: String,
+    pub owner_user_id: i64,
+    pub name: String,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub hostname: Option<String>,
+    pub hw_encoder: Option<String>,
+    pub agent_id: Option<String>,
+    pub last_seen: Option<i64>,
+    pub last_rtt_p99_ms: Option<f64>,
+    pub last_candidates_json: Option<String>,
+    #[serde(skip)]
+    pub machine_token_hash: String,
+    pub created_at: i64,
+}
+
 /// A data-plane agent registered with the control plane.
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct Agent {
@@ -311,6 +330,23 @@ impl Db {
                 ON tunnel_reports (tunnel_id, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_tunnel_reports_ip_created
                 ON tunnel_reports (reporter_ip, created_at DESC);
+            CREATE TABLE IF NOT EXISTS machines (
+                id TEXT PRIMARY KEY,
+                owner_user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                os TEXT,
+                arch TEXT,
+                hostname TEXT,
+                hw_encoder TEXT,
+                agent_id TEXT,
+                last_seen INTEGER,
+                last_rtt_p99_ms REAL,
+                last_candidates_json TEXT,
+                machine_token_hash TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_machines_owner
+                ON machines (owner_user_id, created_at DESC);
             "#,
         )
         .execute(&self.pool)
@@ -1141,6 +1177,152 @@ impl Db {
                 .await
                 .unwrap_or(None);
         row.is_some()
+    }
+
+    // ─── User-owned machines (remote desktop hosts) ────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_machine(
+        &self,
+        id: &str,
+        owner_user_id: i64,
+        name: &str,
+        os: Option<&str>,
+        arch: Option<&str>,
+        hostname: Option<&str>,
+        hw_encoder: Option<&str>,
+        machine_token_hash: &str,
+        created_at: i64,
+    ) -> Result<Machine, sqlx::Error> {
+        sqlx::query(
+            r#"INSERT INTO machines
+               (id, owner_user_id, name, os, arch, hostname, hw_encoder, machine_token_hash, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"#,
+        )
+        .bind(id)
+        .bind(owner_user_id)
+        .bind(name)
+        .bind(os)
+        .bind(arch)
+        .bind(hostname)
+        .bind(hw_encoder)
+        .bind(machine_token_hash)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query_as::<_, Machine>("SELECT * FROM machines WHERE id = ?1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+    }
+
+    pub async fn list_machines_by_owner(
+        &self,
+        owner_user_id: i64,
+    ) -> Result<Vec<Machine>, sqlx::Error> {
+        sqlx::query_as::<_, Machine>(
+            "SELECT * FROM machines WHERE owner_user_id = ?1 ORDER BY created_at DESC",
+        )
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    pub async fn count_machines_by_owner(&self, owner_user_id: i64) -> Result<usize, sqlx::Error> {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM machines WHERE owner_user_id = ?1")
+            .bind(owner_user_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(n as usize)
+    }
+
+    pub async fn find_machine_by_owner(
+        &self,
+        id: &str,
+        owner_user_id: i64,
+    ) -> Result<Option<Machine>, sqlx::Error> {
+        sqlx::query_as::<_, Machine>("SELECT * FROM machines WHERE id = ?1 AND owner_user_id = ?2")
+            .bind(id)
+            .bind(owner_user_id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn find_machine_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<Machine>, sqlx::Error> {
+        sqlx::query_as::<_, Machine>("SELECT * FROM machines WHERE machine_token_hash = ?1")
+            .bind(token_hash)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn rename_machine(
+        &self,
+        id: &str,
+        owner_user_id: i64,
+        new_name: &str,
+    ) -> Result<Option<Machine>, sqlx::Error> {
+        let res = sqlx::query("UPDATE machines SET name = ?1 WHERE id = ?2 AND owner_user_id = ?3")
+            .bind(new_name)
+            .bind(id)
+            .bind(owner_user_id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.find_machine_by_owner(id, owner_user_id).await
+    }
+
+    pub async fn delete_machine(&self, id: &str, owner_user_id: i64) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM machines WHERE id = ?1 AND owner_user_id = ?2")
+            .bind(id)
+            .bind(owner_user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn touch_machine_heartbeat(
+        &self,
+        id: &str,
+        os: Option<&str>,
+        arch: Option<&str>,
+        hostname: Option<&str>,
+        hw_encoder: Option<&str>,
+        agent_id: Option<&str>,
+        rtt_p99_ms: Option<f64>,
+        candidates_json: Option<&str>,
+        now: i64,
+    ) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query(
+            r#"UPDATE machines
+               SET last_seen = ?1,
+                   os = COALESCE(?2, os),
+                   arch = COALESCE(?3, arch),
+                   hostname = COALESCE(?4, hostname),
+                   hw_encoder = COALESCE(?5, hw_encoder),
+                   agent_id = COALESCE(?6, agent_id),
+                   last_rtt_p99_ms = COALESCE(?7, last_rtt_p99_ms),
+                   last_candidates_json = COALESCE(?8, last_candidates_json)
+               WHERE id = ?9"#,
+        )
+        .bind(now)
+        .bind(os)
+        .bind(arch)
+        .bind(hostname)
+        .bind(hw_encoder)
+        .bind(agent_id)
+        .bind(rtt_p99_ms)
+        .bind(candidates_json)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 }
 

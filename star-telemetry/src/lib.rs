@@ -165,6 +165,34 @@ impl Telemetry {
         self.inner.is_some()
     }
 
+    /// Record a non-blocking transport link quality snapshot (RTT, P99, Jitter,
+    /// loss, datagram drops) to Radar telemetry when enabled.
+    pub fn record_link_snapshot(
+        &self,
+        transport: &str,
+        rtt_ms: Option<f32>,
+        rtt_p99_ms: Option<f32>,
+        jitter_ms: Option<f32>,
+        loss_ppm: u32,
+        datagram_drops: u64,
+    ) {
+        if self.inner.is_none() {
+            return;
+        }
+        let op = self.operation("tunnel.link_quality", None);
+        op.finish(
+            "ok",
+            json!({
+                "tunnel.transport": transport,
+                "tunnel.rtt_ms": rtt_ms,
+                "tunnel.rtt_p99_ms": rtt_p99_ms,
+                "tunnel.jitter_ms": jitter_ms,
+                "tunnel.loss_ppm": loss_ppm,
+                "tunnel.datagram_drops": datagram_drops,
+            }),
+        );
+    }
+
     pub fn operation(&self, name: &'static str, parent: Option<&str>) -> Operation {
         let span = self.inner.as_ref().map(|_| {
             let parent = parent.and_then(xradar::parse_traceparent);

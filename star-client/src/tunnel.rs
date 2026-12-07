@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use star_proto::ControlMessage;
 use star_proto::message::{ClientMetadata, TunnelProtocol};
@@ -8,6 +8,36 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::ws_transport::ClientWsTransport;
 
+const DEFAULT_HEARTBEAT_SECS: u64 = 5;
+const DEFAULT_MAX_HEARTBEAT_MISSES: u32 = 3;
+const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Output mode for tunnel lifecycle banners (`text` for humans, `json` for scripts/AI agents).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+/// Optional metadata included in the initial `ready` JSON event (e.g. for `--temp` / `star quick`).
+#[derive(Clone, Debug, Default)]
+pub struct TunnelBannerMeta {
+    pub output: OutputFormat,
+    pub claim_token: Option<String>,
+    pub expires_at: Option<String>,
+    pub is_temporary: bool,
+}
+
+/// Optional control-plane refresh hook so a disconnected tunnel can re-resolve
+/// updated or healthier agent endpoints rather than retrying a dead node forever.
+#[derive(Clone, Debug)]
+pub struct RefreshTarget {
+    pub control_url: String,
+    pub auth_token: String,
+    pub transport: String,
+}
+
 pub async fn run_tunnel(
     local_port: u16,
     protocol: TunnelProtocol,
@@ -15,42 +45,72 @@ pub async fn run_tunnel(
     token: Option<&str>,
     subdomain: Option<&str>,
 ) {
-    let base_delay = Duration::from_secs(1);
-    let max_delay = Duration::from_secs(60);
-    // 0-based attempt counter feeding the shared exponential-backoff calculator.
-    // `backoff_delay(base, attempt, max)` reproduces the previous
-    // `(retry_delay * 2).min(max_delay)` accumulator exactly: attempt 0 -> 1s,
-    // 1 -> 2s, 2 -> 4s, ... 5 -> 32s, 6+ -> 60s (capped), identical sequence.
+    run_tunnel_with_candidates(
+        local_port,
+        protocol,
+        &[server_url.to_string()],
+        token,
+        subdomain,
+        None,
+    )
+    .await;
+}
+
+pub async fn run_tunnel_with_candidates(
+    local_port: u16,
+    protocol: TunnelProtocol,
+    initial_endpoints: &[String],
+    token: Option<&str>,
+    subdomain: Option<&str>,
+    refresh: Option<RefreshTarget>,
+) {
+    run_tunnel_with_options(
+        local_port,
+        protocol,
+        initial_endpoints,
+        token,
+        subdomain,
+        refresh,
+        TunnelBannerMeta::default(),
+    )
+    .await;
+}
+
+pub async fn run_tunnel_with_options(
+    local_port: u16,
+    protocol: TunnelProtocol,
+    initial_endpoints: &[String],
+    token: Option<&str>,
+    subdomain: Option<&str>,
+    refresh: Option<RefreshTarget>,
+    meta: TunnelBannerMeta,
+) {
+    let base_delay = Duration::from_millis(500);
+    let max_delay = Duration::from_secs(15);
+    let heartbeat_interval = configured_heartbeat_interval();
+    let max_misses = configured_max_misses();
     let mut attempt: u32 = 0;
+    let mut endpoints: Vec<String> = initial_endpoints.to_vec();
 
     loop {
-        let mux_result = if server_url.starts_with("kcp://") {
-            star_tunnel::transport::kcp::KcpTransport::connect_url(server_url)
-                .await
-                .map(|transport| Arc::new(Multiplexer::client(transport)))
-        } else if server_url.starts_with("quic://") {
-            star_tunnel::transport::quic::QuicTransport::connect_url(server_url)
-                .await
-                .map(|transport| Arc::new(Multiplexer::client(transport)))
-        } else if let Some(tcp_addr) = server_url.strip_prefix("tcp://") {
-            star_tunnel::transport::tcp::TcpTransport::connect(tcp_addr)
-                .await
-                .map(|transport| Arc::new(Multiplexer::client(transport)))
-        } else {
-            let ws_url = websocket_endpoint(server_url);
-            ClientWsTransport::connect(&ws_url)
-                .await
-                .map(|transport| Arc::new(Multiplexer::client(transport)))
-        };
-        let mux = match mux_result {
-            Ok(mux) => mux,
-            Err(e) => {
-                let retry_delay = w_util::backoff::backoff_delay(base_delay, attempt, max_delay);
-                eprintln!("Connection failed: {}. Retrying in {:?}...", e, retry_delay);
-                tokio::time::sleep(retry_delay).await;
-                attempt = attempt.saturating_add(1);
-                continue;
-            }
+        if attempt > 0
+            && let Some(ref target) = refresh
+            && let Ok(updated) = refresh_connect_endpoints(target).await
+            && !updated.is_empty()
+        {
+            endpoints = updated;
+        }
+
+        let Some((mux, active_endpoint)) = dial_first_available(&endpoints).await else {
+            let retry_delay = w_util::backoff::backoff_delay(base_delay, attempt, max_delay);
+            eprintln!(
+                "All transport endpoints failed ({}). Retrying in {:?}...",
+                endpoints.join(", "),
+                retry_delay
+            );
+            tokio::time::sleep(retry_delay).await;
+            attempt = attempt.saturating_add(1);
+            continue;
         };
 
         attempt = 0;
@@ -74,33 +134,37 @@ pub async fn run_tunnel(
             continue;
         }
 
-        match mux.recv_control().await {
-            Ok(ControlMessage::Assigned {
+        match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, mux.recv_control()).await {
+            Ok(Ok(ControlMessage::Assigned {
                 tunnel_id,
                 public_url,
                 ..
-            }) => {
-                print_banner(local_port, protocol, &public_url, &tunnel_id, server_url);
+            })) => {
+                emit_ready_banner(
+                    local_port,
+                    protocol,
+                    &public_url,
+                    &tunnel_id,
+                    &active_endpoint,
+                    mux.transport_name(),
+                    mux.supports_unreliable_datagrams(),
+                    &meta,
+                );
             }
-            Ok(ControlMessage::Error { code, message }) => {
+            Ok(Ok(ControlMessage::Error { code, message })) => {
                 eprintln!("Server rejected: [{}] {}", code, message);
                 return;
             }
             _ => {
-                eprintln!("Unexpected response from server");
+                eprintln!("Unexpected or timed-out response from server");
+                attempt = attempt.saturating_add(1);
                 continue;
             }
         };
 
         let mux_heartbeat = mux.clone();
         let heartbeat_task = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                let msg = ControlMessage::Heartbeat { metrics: None };
-                if mux_heartbeat.send_control(msg).await.is_err() {
-                    break;
-                }
-            }
+            run_heartbeat_probe_loop(mux_heartbeat, heartbeat_interval, max_misses).await;
         });
 
         let mux_accept = mux.clone();
@@ -135,22 +199,227 @@ pub async fn run_tunnel(
             _ = accept_task => {}
         }
 
+        let snap = mux.metrics().snapshot();
+        mux.shutdown().await;
         eprintln!();
-        // After a successful connect `attempt` was reset to 0, so this matches
-        // the previous reconnect delay of exactly `base_delay` (1s).
         let retry_delay = w_util::backoff::backoff_delay(base_delay, attempt, max_delay);
-        eprintln!("Connection lost. Reconnecting in {:?}...", retry_delay);
+        eprintln!(
+            "Connection lost (transport={}, rtt_p99={:.1}ms, jitter={:.1}ms, loss={:.2}%). Reconnecting in {:?}...",
+            snap.transport,
+            snap.rtt_p99_ms.unwrap_or(0.0),
+            snap.jitter_ms.unwrap_or(0.0),
+            snap.loss_ppm as f32 / 10_000.0,
+            retry_delay
+        );
+        attempt = attempt.saturating_add(1);
         tokio::time::sleep(retry_delay).await;
     }
 }
 
-fn print_banner(
+/// Active heartbeat probe loop: measures exact RTT/P99/Jitter via echoed
+/// timestamps and trips fast blackhole failover after `max_misses` timeouts.
+async fn run_heartbeat_probe_loop(mux: Arc<Multiplexer>, interval: Duration, max_misses: u32) {
+    let metrics = mux.metrics();
+    loop {
+        tokio::time::sleep(interval).await;
+
+        let sent_ms = star_tunnel::metrics::now_millis();
+        let sent_at = Instant::now();
+        let snap = metrics.snapshot();
+        metrics.record_probe_sent();
+
+        let msg = ControlMessage::Heartbeat {
+            metrics: None,
+            client_ts_ms: Some(sent_ms),
+            link_stats: Some(snap.to_proto()),
+        };
+        if mux.send_control(msg).await.is_err() {
+            break;
+        }
+
+        match tokio::time::timeout(interval, wait_for_heartbeat_ack(&mux)).await {
+            Ok(Ok(true)) => {
+                metrics.record_rtt(sent_at.elapsed());
+                let updated = metrics.snapshot();
+                tracing::debug!(
+                    transport = %updated.transport,
+                    rtt_ms = updated.rtt_ewma_ms.unwrap_or(0.0),
+                    p99_ms = updated.rtt_p99_ms.unwrap_or(0.0),
+                    jitter_ms = updated.jitter_ms.unwrap_or(0.0),
+                    loss_ppm = updated.loss_ppm,
+                    dgram_drops = updated.datagram_drops,
+                    "link heartbeat ack"
+                );
+            }
+            Ok(Ok(false)) => {
+                // Server requested graceful shutdown.
+                break;
+            }
+            Ok(Err(_)) => {
+                // Control channel closed.
+                break;
+            }
+            Err(_) => {
+                let misses = metrics.record_probe_miss();
+                tracing::warn!(
+                    misses,
+                    max_misses,
+                    transport = metrics.transport_name(),
+                    "heartbeat ack timed out"
+                );
+                if metrics.is_blackholed(max_misses) {
+                    tracing::warn!(
+                        transport = metrics.transport_name(),
+                        misses,
+                        "link blackhole detected; triggering fast failover"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn wait_for_heartbeat_ack(mux: &Multiplexer) -> Result<bool, star_tunnel::TunnelError> {
+    loop {
+        match mux.recv_control().await? {
+            ControlMessage::HeartbeatAck { .. } => return Ok(true),
+            ControlMessage::Shutdown { reason } => {
+                tracing::warn!(%reason, "server initiated tunnel shutdown");
+                return Ok(false);
+            }
+            _ => continue,
+        }
+    }
+}
+
+async fn dial_first_available(endpoints: &[String]) -> Option<(Arc<Multiplexer>, String)> {
+    for endpoint in endpoints {
+        match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, dial_endpoint(endpoint)).await {
+            Ok(Ok(mux)) => return Some((mux, endpoint.clone())),
+            Ok(Err(error)) => {
+                tracing::warn!(endpoint, %error, "transport dial failed; trying next candidate");
+            }
+            Err(_) => {
+                tracing::warn!(endpoint, "transport dial timed out; trying next candidate");
+            }
+        }
+    }
+    None
+}
+
+async fn dial_endpoint(server_url: &str) -> Result<Arc<Multiplexer>, star_tunnel::TunnelError> {
+    if server_url.starts_with("kcp://") {
+        star_tunnel::transport::kcp::KcpTransport::connect_url(server_url)
+            .await
+            .map(|transport| Arc::new(Multiplexer::client(transport)))
+    } else if server_url.starts_with("quic://") {
+        star_tunnel::transport::quic::QuicTransport::connect_url(server_url)
+            .await
+            .map(|transport| Arc::new(Multiplexer::client(transport)))
+    } else if let Some(tcp_addr) = server_url.strip_prefix("tcp://") {
+        star_tunnel::transport::tcp::TcpTransport::connect(tcp_addr)
+            .await
+            .map(|transport| Arc::new(Multiplexer::client(transport)))
+    } else {
+        let ws_url = websocket_endpoint(server_url);
+        ClientWsTransport::connect(&ws_url)
+            .await
+            .map(|transport| Arc::new(Multiplexer::client(transport)))
+    }
+}
+
+async fn refresh_connect_endpoints(target: &RefreshTarget) -> anyhow::Result<Vec<String>> {
+    let info = crate::resolve_connect_token(&target.control_url, &target.auth_token).await?;
+    crate::choose_transport_candidates(
+        &info.ws_url,
+        info.tcp_url.as_deref(),
+        info.quic_url.as_deref(),
+        info.kcp_url.as_deref(),
+        &target.transport,
+    )
+}
+
+fn configured_heartbeat_interval() -> Duration {
+    let secs = std::env::var("STAR_HEARTBEAT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_HEARTBEAT_SECS)
+        .clamp(1, 60);
+    Duration::from_secs(secs)
+}
+
+fn configured_max_misses() -> u32 {
+    std::env::var("STAR_HEARTBEAT_MAX_MISSES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_MAX_HEARTBEAT_MISSES)
+        .clamp(1, 10)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_ready_json(
     local_port: u16,
     protocol: TunnelProtocol,
     public_url: &str,
     tunnel_id: &str,
     server_url: &str,
+    transport_name: &str,
+    unreliable_datagrams: bool,
+    meta: &TunnelBannerMeta,
+) -> serde_json::Value {
+    let proto_str = match protocol {
+        TunnelProtocol::Http => "http",
+        TunnelProtocol::Tcp => "tcp",
+        TunnelProtocol::Udp => "udp",
+    };
+    let mut obj = serde_json::json!({
+        "event": "ready",
+        "version": env!("CARGO_PKG_VERSION"),
+        "url": public_url,
+        "tunnel_id": tunnel_id,
+        "protocol": proto_str,
+        "transport": transport_name,
+        "unreliable_datagrams": unreliable_datagrams,
+        "agent": server_url,
+        "local": format!("127.0.0.1:{local_port}"),
+        "temporary": meta.is_temporary,
+    });
+    if let Some(ref claim) = meta.claim_token {
+        obj["claim_token"] = serde_json::json!(claim);
+    }
+    if let Some(ref exp) = meta.expires_at {
+        obj["expires_at"] = serde_json::json!(exp);
+    }
+    obj
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_ready_banner(
+    local_port: u16,
+    protocol: TunnelProtocol,
+    public_url: &str,
+    tunnel_id: &str,
+    server_url: &str,
+    transport_name: &str,
+    unreliable_datagrams: bool,
+    meta: &TunnelBannerMeta,
 ) {
+    if meta.output == OutputFormat::Json {
+        let json = build_ready_json(
+            local_port,
+            protocol,
+            public_url,
+            tunnel_id,
+            server_url,
+            transport_name,
+            unreliable_datagrams,
+            meta,
+        );
+        println!("{json}");
+        return;
+    }
+
     let proto_str = match protocol {
         TunnelProtocol::Http => "http",
         TunnelProtocol::Tcp => "tcp",
@@ -158,12 +427,21 @@ fn print_banner(
     };
     let local = format!("localhost:{}", local_port);
     let version = env!("CARGO_PKG_VERSION");
+    let dgram_str = if unreliable_datagrams {
+        "quic-datagram (HoL-free)"
+    } else {
+        "stream-framed"
+    };
 
     eprintln!();
     eprintln!("Star                                            (Ctrl+C to quit)");
     eprintln!();
     eprintln!("Version                       {}", version);
     eprintln!("Protocol                      {}", proto_str);
+    eprintln!(
+        "Transport                     {} ({})",
+        transport_name, dgram_str
+    );
     eprintln!("Tunnel ID                     {}", tunnel_id);
     eprintln!("Agent                         {}", server_url);
     eprintln!();
@@ -181,6 +459,7 @@ async fn bridge_stream_to_local(stream: star_tunnel::MuxStream, local_port: u16)
             return;
         }
     };
+    let _ = tcp.set_nodelay(true);
 
     let (mut reader, writer) = stream.split();
     let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp);
@@ -234,7 +513,8 @@ fn websocket_endpoint(server_url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::websocket_endpoint;
+    use super::*;
+    use star_tunnel::transport::memory;
 
     #[test]
     fn websocket_endpoint_accepts_origin_or_explicit_path() {
@@ -254,5 +534,87 @@ mod tests {
             websocket_endpoint("wss://agent.example.com/ws/"),
             "wss://agent.example.com/ws"
         );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_probe_loop_detects_blackhole_quickly() {
+        let (a, _b_silent) = memory::pair(16);
+        let mux = Arc::new(Multiplexer::client(a));
+
+        let start = Instant::now();
+        run_heartbeat_probe_loop(mux.clone(), Duration::from_millis(25), 2).await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            mux.metrics().is_blackholed(2),
+            "expected blackhole state after 2 consecutive missed acks"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "blackhole detection took too long: {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_probe_loop_records_rtt_on_ack() {
+        let (a, b) = memory::pair(32);
+        let client_mux = Arc::new(Multiplexer::client(a));
+        let server_mux = Arc::new(Multiplexer::server(b));
+
+        let responder = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok(ControlMessage::Heartbeat { client_ts_ms, .. }) =
+                    server_mux.recv_control().await
+                {
+                    let _ = server_mux
+                        .send_control(ControlMessage::HeartbeatAck {
+                            server_time: 100,
+                            client_ts_ms,
+                        })
+                        .await;
+                }
+            }
+            let _ = server_mux
+                .send_control(ControlMessage::Shutdown {
+                    reason: "done".to_string(),
+                })
+                .await;
+        });
+
+        run_heartbeat_probe_loop(client_mux.clone(), Duration::from_millis(20), 3).await;
+        responder.await.unwrap();
+
+        let snap = client_mux.metrics().snapshot();
+        assert!(snap.sample_count >= 2, "expected >=2 RTT samples");
+        assert!(snap.rtt_ewma_ms.is_some());
+        assert_eq!(snap.consecutive_misses, 0);
+    }
+
+    #[test]
+    fn ready_json_is_agent_readable_with_optional_temp_fields() {
+        let meta = TunnelBannerMeta {
+            output: OutputFormat::Json,
+            claim_token: Some("claim_abc".to_string()),
+            expires_at: Some("1800000000".to_string()),
+            is_temporary: true,
+        };
+        let v = build_ready_json(
+            8000,
+            TunnelProtocol::Http,
+            "https://swift-otter.http.vg",
+            "t-123",
+            "quic://http.vg:8844",
+            "quic",
+            true,
+            &meta,
+        );
+        assert_eq!(v["event"], "ready");
+        assert_eq!(v["url"], "https://swift-otter.http.vg");
+        assert_eq!(v["transport"], "quic");
+        assert_eq!(v["unreliable_datagrams"], true);
+        assert_eq!(v["local"], "127.0.0.1:8000");
+        assert_eq!(v["temporary"], true);
+        assert_eq!(v["claim_token"], "claim_abc");
     }
 }

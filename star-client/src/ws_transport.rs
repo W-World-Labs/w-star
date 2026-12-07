@@ -91,4 +91,8 @@ impl Transport for ClientWsTransport {
         self.alive = false;
         Ok(())
     }
+
+    fn transport_name(&self) -> &'static str {
+        "ws"
+    }
 }

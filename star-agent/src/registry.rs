@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use star_proto::LinkStats;
 use star_proto::message::{ClientMetadata, LoadMetrics, TunnelProtocol};
 use star_tunnel::Multiplexer;
 
@@ -17,6 +18,7 @@ pub struct TunnelInfo {
     pub last_heartbeat: Instant,
     pub created_at: Instant,
     pub load_metrics: Option<LoadMetrics>,
+    pub link_stats: Option<LinkStats>,
     /// W-ID subject of the user who owns this tunnel, as attested by the control
     /// plane at admission. `None` for the static-token debug path (unattributed).
     pub wid_sub: Option<String>,
@@ -153,6 +155,7 @@ impl AgentRegistry {
             last_heartbeat: Instant::now(),
             created_at: Instant::now(),
             load_metrics: None,
+            link_stats: None,
             wid_sub,
             control_tunnel_id,
         };
@@ -212,11 +215,19 @@ impl AgentRegistry {
         Some(routes.tunnels.get(tunnel_id)?.mux.clone())
     }
 
-    pub fn update_heartbeat(&self, tunnel_id: &str, metrics: Option<LoadMetrics>) {
+    pub fn update_heartbeat(
+        &self,
+        tunnel_id: &str,
+        metrics: Option<LoadMetrics>,
+        link_stats: Option<LinkStats>,
+    ) {
         if let Some(entry) = self.routes.write().unwrap().tunnels.get_mut(tunnel_id) {
             entry.info.last_heartbeat = Instant::now();
             if metrics.is_some() {
                 entry.info.load_metrics = metrics;
+            }
+            if link_stats.is_some() {
+                entry.info.link_stats = link_stats;
             }
         }
     }
@@ -253,6 +264,29 @@ impl AgentRegistry {
 
     pub fn tunnel_count(&self) -> usize {
         self.routes.read().unwrap().tunnels.len()
+    }
+
+    /// Mean of the latest client-reported P99 RTT (ms) across active tunnels, if any.
+    pub fn average_rtt_p99_ms(&self) -> Option<f32> {
+        let routes = self.routes.read().unwrap();
+        let mut sum = 0.0f32;
+        let mut count = 0u32;
+        for entry in routes.tunnels.values() {
+            if let Some(p99) = entry
+                .info
+                .link_stats
+                .as_ref()
+                .and_then(|stats| stats.rtt_p99_ms.or(stats.rtt_ms))
+            {
+                sum += p99;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            None
+        } else {
+            Some(sum / count as f32)
+        }
     }
 
     /// Subdomains of all currently-registered HTTP tunnels (reported to control

@@ -1,10 +1,10 @@
-use crate::{WebState, auth, moderation, web_audit, web_connect, web_tunnels};
+use crate::{WebState, auth, moderation, web_audit, web_connect, web_machines, web_tunnels};
 use axum::{
     Router,
     extract::{DefaultBodyLimit, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use serde::Deserialize;
 
@@ -73,6 +73,28 @@ pub fn control_router(state: WebState) -> Router {
             get(moderation::admin_screenshot),
         )
         .route("/v1/connect", post(web_connect::connect))
+        .route(
+            "/v1/machines",
+            get(web_machines::list).post(web_machines::create),
+        )
+        .route(
+            "/v1/machines/heartbeat",
+            post(web_machines::machine_heartbeat),
+        )
+        .route(
+            "/v1/machines/{id}",
+            patch(web_machines::rename).delete(web_machines::delete),
+        )
+        .route(
+            "/v1/machines/{id}/connect",
+            post(web_machines::connect_machine),
+        )
+        .route("/v1/p2p/sessions", post(crate::p2p::create_session))
+        .route("/v1/p2p/sessions/{id}", get(crate::p2p::get_session))
+        .route(
+            "/v1/p2p/sessions/{id}/answer",
+            post(crate::p2p::answer_session),
+        )
         .route("/v1/audit", get(web_audit::list))
         .route("/v1/agents", get(crate::agents::handle_list_agents))
         .route("/v1/agents/enroll", post(crate::agents::handle_enroll))

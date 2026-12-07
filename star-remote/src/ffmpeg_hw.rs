@@ -1,0 +1,335 @@
+//! Hardware encoder detection, ultra-low-latency FFmpeg argument builders
+//! (VideoToolbox / NVENC / QSV / AMF / VAAPI), and Annex-B H.264 access-unit splitter.
+
+use std::process::Command;
+
+use bytes::{Bytes, BytesMut};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwEncoderKind {
+    VideoToolboxH264,
+    VideoToolboxHevc,
+    NvencH264,
+    NvencHevc,
+    QsvH264,
+    AmfH264,
+    VaapiH264,
+    SoftwareX264,
+}
+
+impl HwEncoderKind {
+    pub fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::VideoToolboxH264 => "h264_videotoolbox",
+            Self::VideoToolboxHevc => "hevc_videotoolbox",
+            Self::NvencH264 => "h264_nvenc",
+            Self::NvencHevc => "hevc_nvenc",
+            Self::QsvH264 => "h264_qsv",
+            Self::AmfH264 => "h264_amf",
+            Self::VaapiH264 => "h264_vaapi",
+            Self::SoftwareX264 => "libx264",
+        }
+    }
+
+    pub fn is_hardware(self) -> bool {
+        !matches!(self, Self::SoftwareX264)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HardwareCapabilities {
+    pub os: &'static str,
+    pub ffmpeg_available: bool,
+    pub capture_backend: &'static str,
+    pub available_encoders: Vec<HwEncoderKind>,
+    pub recommended_encoder: Option<HwEncoderKind>,
+}
+
+impl HardwareCapabilities {
+    pub fn detect() -> Self {
+        let os = std::env::consts::OS;
+        let capture_backend = match os {
+            "macos" => "avfoundation (ScreenCaptureKit / CoreGraphics)",
+            "windows" => "ddagrab (DXGI Desktop Duplication) / gdigrab",
+            "linux" => "kmsgrab / pipewire / x11grab",
+            _ => "synthetic",
+        };
+
+        let output = Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output();
+
+        let Ok(out) = output else {
+            return Self {
+                os,
+                ffmpeg_available: false,
+                capture_backend,
+                available_encoders: Vec::new(),
+                recommended_encoder: None,
+            };
+        };
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let probe_order = match os {
+            "macos" => &[
+                HwEncoderKind::VideoToolboxH264,
+                HwEncoderKind::VideoToolboxHevc,
+                HwEncoderKind::SoftwareX264,
+            ][..],
+            "windows" => &[
+                HwEncoderKind::NvencH264,
+                HwEncoderKind::NvencHevc,
+                HwEncoderKind::QsvH264,
+                HwEncoderKind::AmfH264,
+                HwEncoderKind::SoftwareX264,
+            ][..],
+            _ => &[
+                HwEncoderKind::NvencH264,
+                HwEncoderKind::VaapiH264,
+                HwEncoderKind::QsvH264,
+                HwEncoderKind::SoftwareX264,
+            ][..],
+        };
+
+        let available_encoders: Vec<HwEncoderKind> = probe_order
+            .iter()
+            .copied()
+            .filter(|enc| stdout.contains(enc.ffmpeg_name()))
+            .collect();
+        let recommended_encoder = available_encoders.first().copied();
+
+        Self {
+            os,
+            ffmpeg_available: out.status.success(),
+            capture_backend,
+            available_encoders,
+            recommended_encoder,
+        }
+    }
+}
+
+/// Build ultra-low-latency zero-B-frame FFmpeg capture+encode arguments outputting
+/// raw Annex-B H.264/HEVC to stdout for direct slicing into Star QUIC Datagrams.
+pub fn build_capture_encode_args(
+    encoder: HwEncoderKind,
+    fps: u32,
+    bitrate_bps: u64,
+    input_spec: Option<&str>,
+) -> Vec<String> {
+    let bitrate_k = (bitrate_bps / 1000).max(500);
+    let gop = (fps * 2).max(30); // 2s GOP; keyframes also triggered on demand
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-fflags".into(),
+        "nobuffer".into(),
+        "-flags".into(),
+        "low_delay".into(),
+    ];
+
+    match std::env::consts::OS {
+        "macos" => {
+            args.extend([
+                "-f".into(),
+                "avfoundation".into(),
+                "-framerate".into(),
+                fps.to_string(),
+                "-capture_cursor".into(),
+                "0".into(), // client-side cursor hides RTT
+                "-i".into(),
+                input_spec.unwrap_or("1:none").into(),
+            ]);
+        }
+        "windows" => {
+            args.extend([
+                "-f".into(),
+                "gdigrab".into(),
+                "-framerate".into(),
+                fps.to_string(),
+                "-draw_mouse".into(),
+                "0".into(),
+                "-i".into(),
+                input_spec.unwrap_or("desktop").into(),
+            ]);
+        }
+        _ => {
+            args.extend([
+                "-f".into(),
+                "x11grab".into(),
+                "-framerate".into(),
+                fps.to_string(),
+                "-draw_mouse".into(),
+                "0".into(),
+                "-i".into(),
+                input_spec.unwrap_or(":0.0").into(),
+            ]);
+        }
+    }
+
+    args.extend([
+        "-c:v".into(),
+        encoder.ffmpeg_name().into(),
+        "-bf".into(),
+        "0".into(),
+        "-g".into(),
+        gop.to_string(),
+        "-b:v".into(),
+        format!("{bitrate_k}k"),
+        "-maxrate".into(),
+        format!("{bitrate_k}k"),
+        "-bufsize".into(),
+        format!("{}k", (bitrate_k / 4).max(250)),
+    ]);
+
+    match encoder {
+        HwEncoderKind::VideoToolboxH264 | HwEncoderKind::VideoToolboxHevc => {
+            args.extend([
+                "-realtime".into(),
+                "true".into(),
+                "-prio_speed".into(),
+                "true".into(),
+            ]);
+        }
+        HwEncoderKind::NvencH264 | HwEncoderKind::NvencHevc => {
+            args.extend([
+                "-preset".into(),
+                "p1".into(),
+                "-tune".into(),
+                "ull".into(),
+                "-rc".into(),
+                "cbr".into(),
+                "-zerolatency".into(),
+                "1".into(),
+            ]);
+        }
+        HwEncoderKind::SoftwareX264 => {
+            args.extend([
+                "-preset".into(),
+                "ultrafast".into(),
+                "-tune".into(),
+                "zerolatency".into(),
+            ]);
+        }
+        _ => {}
+    }
+
+    args.extend([
+        "-f".into(),
+        if matches!(
+            encoder,
+            HwEncoderKind::VideoToolboxHevc | HwEncoderKind::NvencHevc
+        ) {
+            "hevc".into()
+        } else {
+            "h264".into()
+        },
+        "pipe:1".into(),
+    ]);
+    args
+}
+
+/// Incremental Annex-B (`00 00 00 01`) H.264 NAL unit splitter that emits complete
+/// NAL slices and flags IDR keyframes (`nal_type == 5`) / SPS (`7`).
+#[derive(Debug, Default)]
+pub struct AnnexBNalSplitter {
+    buf: BytesMut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NalUnit {
+    pub nal_type: u8,
+    pub is_keyframe: bool,
+    pub data: Bytes,
+}
+
+impl AnnexBNalSplitter {
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<NalUnit> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        while let Some(first) = find_start_code(&self.buf, 0) {
+            if let Some(second) = find_start_code(&self.buf, first + 4) {
+                if first > 0 {
+                    let _ = self.buf.split_to(first);
+                }
+                let raw = self.buf.split_to(second - first).freeze();
+                let nal_type = raw.get(4).map(|b| b & 0x1f).unwrap_or(0);
+                out.push(NalUnit {
+                    nal_type,
+                    is_keyframe: matches!(nal_type, 5 | 7),
+                    data: raw,
+                });
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn flush(&mut self) -> Option<NalUnit> {
+        let first = find_start_code(&self.buf, 0)?;
+        if first > 0 {
+            let _ = self.buf.split_to(first);
+        }
+        if self.buf.len() <= 4 {
+            self.buf.clear();
+            return None;
+        }
+        let raw = self.buf.split().freeze();
+        let nal_type = raw.get(4).map(|b| b & 0x1f).unwrap_or(0);
+        Some(NalUnit {
+            nal_type,
+            is_keyframe: matches!(nal_type, 5 | 7),
+            data: raw,
+        })
+    }
+}
+
+fn find_start_code(buf: &[u8], from: usize) -> Option<usize> {
+    if buf.len() < from + 4 {
+        return None;
+    }
+    buf[from..]
+        .windows(4)
+        .position(|w| w == [0, 0, 0, 1])
+        .map(|pos| from + pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annexb_splitter_separates_sps_idr_and_p_slices() {
+        let mut splitter = AnnexBNalSplitter::default();
+        let stream = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, // SPS (type 7)
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, // IDR (type 5)
+            0, 0, 0, 1, 0x41, 0x9a, 0x01, 0x02, // P-slice (type 1)
+        ];
+        let mut units = splitter.push(&stream[..10]);
+        units.extend(splitter.push(&stream[10..]));
+        if let Some(last) = splitter.flush() {
+            units.push(last);
+        }
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[0].nal_type, 7);
+        assert!(units[0].is_keyframe);
+        assert_eq!(units[1].nal_type, 5);
+        assert!(units[1].is_keyframe);
+        assert_eq!(units[2].nal_type, 1);
+        assert!(!units[2].is_keyframe);
+    }
+
+    #[test]
+    fn builds_zero_latency_args_for_hw_encoders() {
+        let vt = build_capture_encode_args(HwEncoderKind::VideoToolboxH264, 60, 20_000_000, None);
+        assert!(vt.iter().any(|a| a == "h264_videotoolbox"));
+        assert!(vt.iter().any(|a| a == "-realtime"));
+        assert!(vt.windows(2).any(|w| w == ["-bf", "0"]));
+
+        let nv = build_capture_encode_args(HwEncoderKind::NvencH264, 120, 30_000_000, None);
+        assert!(nv.iter().any(|a| a == "h264_nvenc"));
+        assert!(nv.windows(2).any(|w| w == ["-tune", "ull"]));
+    }
+}

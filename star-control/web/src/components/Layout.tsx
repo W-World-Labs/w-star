@@ -28,6 +28,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         <nav className="flex items-center gap-2">
           {tab("/", "Dashboard")}
           {tab("/tunnels", "Tunnels")}
+          {tab("/machines", "Machines")}
           {isAdmin ? tab("/moderation", "Moderation") : null}
           {tab("/report", "Report abuse")}
           <Button

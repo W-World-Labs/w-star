@@ -1,10 +1,23 @@
 pub mod datagram;
 pub mod error;
+pub mod fec;
+pub mod media;
+pub mod metrics;
 pub mod mux;
+pub mod p2p;
+pub mod pacing;
 pub mod transport;
 
 pub use error::TunnelError;
+pub use fec::{AdaptiveFecPolicy, FecDecoder, FecEncoder, FecStats};
+pub use media::{
+    AdaptiveJitterBuffer, AssembledFrame, ChannelKind, FrameStageTimings, MediaPacketHeader,
+    PipelineSummary, PipelineTelemetry,
+};
+pub use metrics::{LinkMetrics, LinkSnapshot};
 pub use mux::{Multiplexer, MuxStream, MuxStreamReader, MuxStreamWriter};
+pub use p2p::{ActivePath, HybridDatagramPath};
+pub use pacing::Pacer;
 pub use transport::Transport;
 
 /// Install the ring provider before any `rustls-no-provider` HTTP client is built.

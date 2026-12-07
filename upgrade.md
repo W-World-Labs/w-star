@@ -1,0 +1,160 @@
+# Star 低延迟实时传输与远控底座升级计划（UU 远程方向）
+
+> **当前基线版本**：`w-star-private` v1.0.8（Rust 2024 / Tokio / Axum / Quinn / KCP-Tokio）  
+> **演进目标**：在完全向后兼容现有 HTTP/TCP/UDP 隧道与 CI 门禁的前提下，将 Star 从“通用内网穿透隧道平台”升级为 **低延迟、无队头阻塞、可观测、可自适应选点与快恢复的实时传输及远控底座**。
+
+---
+
+## 1. 五大核心技术难点与 Star 代码现状映射
+
+| # | 技术难点 | 核心机理与业界挑战 | Star v1.0.8 代码现状诊断 |
+|---|---|---|---|
+| **1** | **跨运营商路由、晚高峰拥塞、端到端 RTT / P99 / Jitter** | 国内三网互联晚高峰排队与随机丢包；体验取决于 **P99 尾延迟** 与 **Jitter** 而非平均 RTT；单点中继绕路会锁死物理延迟下限。 | `star-control/src/web_tunnels.rs` 中 `agent_id == "auto"` 仅执行 `list_online_agents().into_iter().next()` 盲选；无 RTT/Jitter/Loss 测距、无运营商匹配、无 P2P 打洞；`star-agent/src/cluster.rs` 集群协调器为占位 stub。 |
+| **2** | **TCP / QUIC / KCP 传输选择，UDP 封装后的队头阻塞（HoL）与重传延迟** | TCP/WSS 严格有序导致全连接 HoL；单一 QUIC 流或 KCP+TLS 有序流同样触发应用层 HoL；把实时 UDP 流量塞进可靠流会造成“双重重传 + 过期帧阻塞新帧”；KCP 激进重传在晚高峰易放大拥塞。 | ① `QuicTransport` 全连接仅开 **1 条** QUIC 双向流承载所有帧，未用 QUIC 原生多流也未启用 RFC 9221 Datagram；<br>② `KcpTransport` 在单一 `KcpStream(stream_mode=true)` 外包 `TlsStream`，存在全连接 HoL 且无 FEC/Pacing；<br>③ `star-tunnel/src/datagram.rs` 将 UDP 报文以 2B 长度前缀塞入可靠有序 `MuxStream`。 |
+| **3** | **视频码率控制、突发流量、缓冲区积压（Bufferbloat）、MTU 分片和丢包恢复** | 视频 I 帧微突发易打爆浅队列；深缓冲区导致延迟飙升；超 ~1200B 触发 IP 分片（丢一片即全包作废）；低 RTT 靠 NACK/ARQ，中高 RTT/丢包需动态 FEC + Pacing + 限深丢旧保新。 | ① `Multiplexer` 所有流共享单一 FIFO `outbound_tx(128)` 且 `select!` 串行读写，大块数据会饿死控制/心跳/输入包；<br>② 收包队列满（64 帧）直接 `Frame::close` 暴力断流，无流控与丢旧保新语义；<br>③ QUIC 未启用 BBR 与低延迟调参，未限制 Datagram MTU；UDP 裸写上限 `65507`。 |
+| **4** | **编码、解码、网络传输、输入反馈全链路延迟（Motion-to-Photon）** | 60fps 远控预算 35–55ms：输入采样(1-2ms) + 上行(RTT/2) + HID 注入(1-2ms) + 抓屏(4-8ms) + 零拷贝硬编(3-6ms) + 下行/FEC/极浅 JitterBuffer + 硬解(3-6ms) + 上屏(4-8ms)。输入必须绝对高优、本地光标隐藏 RTT、全链路打点定位瓶颈。 | 尚无端侧采集/硬编/硬解/HID 注入栈；通道层也未将“高优控制/输入”与“大吞吐数据/视频”做优先级隔离。 |
+| **5** | **节点异常、网络切换、连接中断的监控、定位与恢复** | Wi-Fi/5G 切换、NAT 老化、静默黑洞丢包、边缘节点故障要求 **1–3s 检测 + 自动切流/迁点**，并能区分线路劣化与节点过载。 | ① `star-client` 心跳固定 **30s** 且 `metrics: None`，不统计 RTT/P99/Jitter；<br>② QUIC `max_idle_timeout` 与 Agent 过期均长达 **90s**；<br>③ 断线后死磕同一 `server_url` 指数退避（1s→60s），无跨节点重选、无 `QUIC→KCP→WSS` 自动降级；<br>④ `star-telemetry` 仅埋点 HTTP 请求，缺少传输层实时质量快照。 |
+
+---
+
+## 2. 升级可行性与系统边界
+
+Star 的纯 Rust + Tokio + Quinn + KCP + Control/Agent 分层架构**完全具备升级为 UU 远程级底座的基因**，但工程边界必须清晰拆分为三层：
+
+1. **软件传输与控制调度层（本仓库直接演进，Phase 1–3）**：
+   消灭 HoL、落地 QUIC 原生多流 + RFC 9221 Unreliable Datagram + BBR + 优先级 QoS Multiplexer + 弱网链路质量估算 + 智能选点 + 协议竞速降级 + 快速迁移 + P2P 打洞信令 + 自适应 FEC/Pacing。
+2. **远程桌面媒体与输入端侧层（Phase 4）**：
+   先通过 Phase 1–3 底座直连 Sunshine/Moonlight 验证真实 1080p/4K 60fps 跨网体验；随后再以独立端侧 crate/应用落地抓屏 + 零拷贝硬件编解码 + GCC 码率控制 + Opus + 虚拟 HID 注入（不破坏现有 `star` CLI 体积门禁）。
+3. **物理多线 BGP 节点网（基础设施层）**：
+   软件优化可将 P2P 直连率与弱网抗抖动逼近协议理论极限；彻底打赢国内晚高峰跨网仍需后续部署多区域 BGP `star-agent` 边缘节点，Star 的多 Agent 架构已天然支持。
+
+---
+
+## 3. 分阶段升级路线图
+
+### Phase 1：传输层去 HoL + 优先级 QoS + 弱网链路观测（立即实施）
+
+**核心目标**：消除单流 HoL 与队列积压饿死问题，建立端到端 RTT / P99 / Jitter / 丢包实时观测与快速断链感知。
+
+* **1.1 协议层扩展 (`star-proto`)** — *保持 IO-free / async-free 与老版本向后兼容*
+  * `FrameType` 新增 `Datagram = 4`（不可靠低延迟数据报帧，允许在支持 Datagram 的载体上直通传输，在字节流载体上降级为帧传输且走丢旧保新策略）。
+  * `FrameFlags` 新增：
+    * `PRIORITY_HIGH = 0x08`（控制、心跳、输入反馈插队优先发送）
+    * `UNRELIABLE = 0x10`（标记允许在拥塞/积压时丢弃，绝不阻塞关键流）
+  * `ControlMessage::Heartbeat` 与 `HeartbeatAck` 增加 `#[serde(default)]` 前向兼容字段：
+    * `client_ts_ms: Option<u64>`（客户端单调/毫秒发包时间，用于无时钟偏差的精确 RTT 测量）
+    * `link_stats: Option<LinkStats>`（平滑 RTT、P99 RTT、Jitter、丢包率 ppm、发送队列深度、传输协议名）
+  * 保持原有 8 字节 `FrameHeader` 格式不变，老节点/老客户端零破坏。
+
+* **1.2 链路质量引擎 (`star-tunnel/src/metrics.rs`)**
+  * 实现轻量无锁/低开销 `LinkMetricsTracker`：
+    * 滑动窗口（默认 64–128 样本）精确计算 `rtt_min_ms`、`rtt_ewma_ms`、`rtt_p50_ms`、`rtt_p95_ms`、`rtt_p99_ms`。
+    * 按 RFC 3550 计算 `jitter_ms`（相邻 RTT 差值平滑估计）。
+    * 追踪心跳/探针连续超时次数、丢包率（`loss_ppm`）、Datagram 丢弃计数（Bufferbloat 指标）与实时发送排队深度。
+
+* **1.3 优先级 QoS Multiplexer + Datagram 直通 (`star-tunnel/src/mux.rs` & `transport.rs`)**
+  * **Transport trait 扩展**（提供默认实现，零破坏现有 WS/TCP/KCP/Memory 传输）：
+    * `supports_unreliable_datagrams(&self) -> bool`
+    * `max_datagram_payload(&self) -> Option<usize>`
+    * `send_datagram(&self, payload: Bytes) -> ...` / `recv_datagram(&self) -> ...`
+    * `transport_name(&self) -> &'static str`
+  * **多级优先级调度器**：
+    * 将单一 `outbound_tx(128)` 拆分为独立通道：`priority_tx`（Control / Heartbeat / Close / `PRIORITY_HIGH` 帧）、`normal_tx`（普通业务流）与 `datagram_tx`（不可靠实时包，限深队列 + **Drop-Oldest 丢旧保新**，防止 Bufferbloat）。
+    * 出站发送循环采用严格优先 + 防饿死配额（优先排空 `priority_rx`，再调度 `datagram_rx` 与 `normal_rx`）。
+  * **QUIC 深度调优 (`QuicTransport`)**：
+    * 开启 **BBR 拥塞控制**（`quinn::congestion::BbrConfig`）替代默认 Cubic，显著降低排队膨胀与尾延迟。
+    * 启用 **RFC 9221 Unreliable Datagram**（配置合理 `datagram_receive_buffer_size` / `datagram_send_buffer_size`），实时 UDP 报文经 QUIC Datagram 直通，**彻底消除 HoL 与双重重传**。
+    * 调整 `initial_mtu(1200)`、`mtu_discovery_config`（启用 DPLPMTUD 防 IP 分片）、`keep_alive_interval(5s)`、`max_idle_timeout(15s)`，将黑洞感知从 90s 压低至 15s 以内。
+    * 提供原生多流辅助能力（`open_bi_stream` / `accept_bi_stream`）与连接迁移观测。
+  * **KCP 弱网防护调优 (`KcpTransport`)**：
+    * 可配置窗口与 MTU（1200B），保持 `fast_mode`，补充发送缓冲约束与较短 keepalive，降低晚高峰重传风暴风险。
+
+* **1.4 弱网仿真与回归测试 (`star-tunnel/tests/impairment.rs`)**
+  * 实现内存弱网损伤器 `ImpairedTransport`（支持可配置基础 RTT、抖动、随机丢包、突发丢包、带宽限速）。
+  * 自动化验证断言：
+    1. 优先级隔离：在普通流持续打满 32KiB 大包时，高优控制/输入帧仍能以极低延迟插队送达；
+    2. Datagram 无 HoL & 丢旧保新：下游消费变慢时自动丢弃旧包保最新帧，绝不触发整条连接断流或延迟无限膨胀；
+    3. QUIC Datagram 端到端转发：真实 Quinn 环回验证 UDP 报文经 QUIC Unreliable Datagram 零分片、保边界收发；
+    4. `LinkMetricsTracker` P50/P99/Jitter 与黑洞连续超时检测精确性验证。
+
+* **1.5 Agent 与 Client 实时链路接入 (`star-agent` & `star-client`)**
+  * `star-agent` & `star-client` UDP 转发支持自动优先走 **Unreliable Datagram 通道**（当载体为 QUIC 且载荷 ≤ 安全 MTU 时零 HoL 直通；超长报文或非 Datagram 载体自动优雅回退到既有流封装，100% 兼容）。
+  * `star-client` 心跳默认缩短为 **5s**（支持 `STAR_HEARTBEAT_SECS` 配置，最低 1s），每次心跳携带 `client_ts_ms` 与最新 `LinkStats`，收到 `HeartbeatAck` 即更新 RTT/P99/Jitter；连续 3 次未回包立刻判定链路黑洞并主动断开重连（无需苦等 90s）。
+  * `star-agent` 在收到 `Heartbeat` 时原样回填 `client_ts_ms` 并记录各隧道实时链路质量。
+
+---
+
+### Phase 2：智能选点调度 + `auto` 协议竞速降级 + 快速故障迁点
+
+**核心目标**：解决跨运营商盲选节点、UDP 限速/封杀以及节点故障/网络切换后的秒级自愈。
+
+* **2.1 控制面与节点健康评分 (`star-control` & `star-agent`)**
+  * Agent 心跳上报实时指标：活跃隧道数、活跃流数、当前节点负载/丢包告警、可选 ISP/标签（`STAR_AGENT_ISP` / `STAR_AGENT_PROBE_LISTEN`）。
+  * Agent 开放轻量化 **UDP/HTTP 测距探针**（`GET /v1/probe` + 可选 UDP Echo），客户端可并发向候选 Agent 发送探针，测得真实 RTT + Jitter + Loss。
+  * `star-control` 的 `auto` 选点从 `.next()` 升级为按健康状态 + 区域偏好 + 负载加权选择，同时在 `/v1/regions` 返回完整探测所需端点与负载摘要。
+* **2.2 客户端 `--transport auto` 竞速/降级与跨节点自愈 (`star-client`)**
+  * 新增 `--transport auto`（保留 `websocket`/`tcp`/`quic`/`kcp` 显式指定）：按 **QUIC → KCP/TLS → WSS** 自动探测可用性与延迟，遇到企业网/运营商 UDP 阻断或严重限速时秒级回退到 WSS。
+  * 断线或黑洞检测触发时：
+    * 重新向 Control 拉取当前在线节点列表并快速测距选出最优健康节点，而不是死磕原故障节点；
+    * 采用快速首轮重连（200ms → 500ms → 1s → 指数退避上限 15s）+ 随机抖动防止重连风暴。
+* **2.3 传输层可观测性 (`star-telemetry`)**
+  * 新增传输会话质量事件上报（协议类型、RTT P50/P99、Jitter、丢包率、重连/降级原因与恢复耗时），接入现有 `xradar` 非阻塞通道。
+
+---
+
+### Phase 3：P2P NAT 穿透直连 + 自适应轻量 FEC + 发送 Pacing
+
+**核心目标**：能直连的端到端流量不绕中继，必须中继的高丢包弱网靠 FEC/Pacing 稳住尾延迟。
+
+* **3.1 P2P 打洞信令与中继热切**
+  * `star-control` 新增轻量化会话信令端点（交换 STUN 反射地址与候选列表）；`star-agent` 内置轻量 STUN 地址反射。
+  * 双端优先建立 P2P QUIC-over-UDP 直连；若对称 NAT 穿透失败或直连丢包 > 阈值，**毫秒级热切至最优 `star-agent` Relay**（零中断业务切换）。
+* **3.2 自适应 FEC 与 Pacing**
+  * 在 `star-tunnel` Datagram 通道层增加可选自适应 FEC（低丢包关闭，1%–10% 动态启用 10%–30% XOR/RS 冗余）与微突发令牌桶 Pacing（吸收视频 I 帧突发，防止打爆浅队列）。
+
+---
+
+### Phase 4：完整远程桌面媒体与输入栈（UU 远程业务闭环）
+
+* **4A（实战验证闭环）**：将 Phase 1–3 升级后的 Star 隧道直接对接 **Sunshine + Moonlight**，在跨运营商与晚高峰环境下压测 1080p/4K 60fps 端到端延迟、P99 与抗丢包表现。
+* **4B（自研一体化端侧，独立 crate/发布物，不增加现有 CLI 体积）**：
+  * 被控端：DXGI/WGC / ScreenCaptureKit / PipeWire 零拷贝抓屏 + NVENC/QSV/AMF/VideoToolbox 超低延迟硬编（无 B 帧 + GDR + 动态码率 GCC）+ Opus 音频 + 虚拟键鼠/手柄 HID 注入。
+  * 控制端：硬件零拷贝解码 + 本地光标渲染 + 极浅自适应 Jitter Buffer + 全链路逐段耗时监控 HUD。
+
+---
+
+## 4. 工程红线与兼容性约束
+
+1. **架构分层**：`star-proto` 严禁引入 IO / async 依赖；依赖方向严格保持 `star-proto → star-tunnel → control/agent/client/sdk`。
+2. **协议前向兼容**：所有新增 `ControlMessage` 字段必须带 `#[serde(default)]`，新增帧类型/标志位对老端无破坏。
+3. **依赖与安全策略**：遵循 `deny.toml` 与 `scripts/check-dependency-graphs.sh`（禁用 `aws-lc-rs`/`aws-smithy-*`，保持统一 `ring` TLS provider，QUIC/KCP 强制校验证书与 hostname）。
+4. **验证标准**：每阶段改动均需通过 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`、`cargo test --workspace --all-features --locked` 与弱网回归测试。
+
+---
+
+## 5. 实施进度跟踪
+
+- [x] **Plan**: 完成五大技术难点梳理与 `upgrade.md` 四阶段详细架构设计
+- [x] **Phase 1.1**: `star-proto` 协议扩展（`FrameType::Datagram`、`PRIORITY_HIGH`/`UNRELIABLE` 标志、心跳时间戳 `client_ts_ms` 与 `LinkStats` 前向兼容字段）
+- [x] **Phase 1.2**: `star-tunnel` 链路质量估算器（`LinkMetrics`：EWMA/P50/P95/P99/Jitter/loss/黑洞检测）、优先级 QoS `Multiplexer` + Drop-Oldest Datagram 队列、QUIC BBR + 1200B MTU + DPLPMTUD + RFC 9221 Unreliable Datagram + 5s/15s 快检、TCP/QUIC/KCP 取消安全 `read_buf` 与 KCP 弱网限深调优
+- [x] **Phase 1.3**: `star-tunnel` 弱网损伤仿真与回归测试（`tests/impairment.rs`：优先级插队、拥塞丢旧保新防 Bufferbloat、真实 Quinn QUIC RFC 9221 Datagram + 超 MTU 回退、抖动/P99/黑洞估算）
+- [x] **Phase 1.4**: `star-agent` & `star-client` & `star-sdk` 接入（Agent QUIC 启用共享 BBR+Datagram 配置、UDP 隧道直通 `send_udp_payload`/`recv_udp_payload`、Agent `/v1/probe` 测距端点与 `client_ts_ms` 回显、Client 默认 5s RTT/P99/Jitter 主动心跳探测与连续 3 次超时黑洞快检）
+- [x] **Phase 2**: `star-control` 多因子智能选点（`select_best_agent` 替代 `.next()` 盲选，综合 QUIC/KCP 能力 + 活跃负载 + P99 RTT + 心跳新鲜度）、Agent 上报 `isp`/`active_tunnels`/`avg_rtt_p99_ms`、`star-client` 新增 `--transport auto`（`QUIC → KCP → WSS` 自动降级）+ 并发 `/v1/probe` 选最低延迟节点 + 断线重刷健康端点、`star-telemetry` 新增 `record_link_snapshot` 链路质量埋点
+- [x] **Phase 3**: P2P NAT 打洞信令 + 自适应轻量 FEC & Pacing
+  - `star-proto`: 新增 `CandidateKind`/`PeerCandidate` 与 `ControlMessage::P2pOffer`/`P2pAnswer`/`P2pFallback`
+  - `star-tunnel`: 新增 `fec.rs`（零洁净延迟、变长报文恢复的自适应 XOR 块 FEC）、`pacing.rs`（微突发令牌桶平滑与基于丢包/抖动的自适应降码率）、`p2p.rs`（轻量 STUN 地址反射、双向同步 UDP Hole Punching、`HybridDatagramPath` P2P 直连 ↔ Star Relay 毫秒级无断流热切）
+  - `star-agent` & `star-control`: Agent 支持可选 `STAR_AGENT_STUN_LISTEN`/`STAR_AGENT_ADVERTISE_STUN` 运行轻量反射器并广播 `stun_url`；Control 新增受鉴权且有界（4096 会话 / 60s TTL）的 `/v1/p2p/sessions`、`/v1/p2p/sessions/{id}`、`/v1/p2p/sessions/{id}/answer` 信令接口
+  - 回归验证：`star-tunnel/tests/phase3_p2p_fec.rs` + `star-control/src/p2p.rs` 单元测试全绿
+- [x] **Phase 4A**: 远控端到端媒体/输入通道 + CLI P2P 加速与多节点测距闭环
+  - `star-tunnel/src/media.rs`: 新增 24B 实时媒体/输入帧头（`Video`/`Audio`/`HidInput`/`Cursor`/`Telemetry`）、MTU 安全视频帧切片 `packetize_video_frame`、丢包自动双发冗余的高优 `send_hid_input`、0–33ms 极浅 `AdaptiveJitterBuffer`（超龄自动淘汰防积压）与 Motion-to-Photon 全阶段耗时统计 `PipelineTelemetry`
+  - `star-client/src/p2p.rs` & `main.rs`: 新增 `star probe`（并发多节点 `/v1/probe` 测距排序表：MIN/P99/JITTER/LOSS/SCORE/能力）与 `star p2p host|join`（一键 STUN 发现 + Control 信令交换 + 双向 UDP 打洞 + 本地 UDP FEC/Pacing 桥接，可直接加速 Sunshine/Moonlight）
+  - 回归验证：`star-tunnel/tests/phase4_media_pipeline.rs`（60fps I/P 帧分片 + 16.7% 丢包下 FEC 恢复 + Pacing 平滑 + 极浅抖动缓冲 + HID 高优抢占，端到端 P99 < 55ms）
+- [x] **Phase 4B（独立端侧原型 `star-remote`，主仓 `Cargo.toml` 已 `exclude`，零影响主仓 `Cargo.lock` 与 musl 二进制体积门禁）**:
+  - `star-remote/src/traits.rs` & `hid.rs`: 定义硬件无关抓屏/编解码/光标 Trait 与 12B 紧凑二进制 HID 编解码（键鼠绝对/相对移动、按键、滚轮、手柄）+ 256 滑窗去重器（配合高丢包双发冗余防重复注入）
+  - `star-remote/src/ffmpeg_hw.rs`: 跨平台硬件编码器自动探测（macOS `h264_videotoolbox`/`hevc_videotoolbox`、Windows `nvenc`/`qsv`/`amf`、Linux `nvenc`/`vaapi`）、零 B 帧超低延迟 FFmpeg 参数生成器与 Annex-B H.264 NAL 分帧/IDR 关键帧识别
+  - `star-remote/src/engine.rs` & `main.rs`: 落地 `star-remote probe-hw --show-cmd` 与 `star-remote bench`（真实 Quinn QUIC BBR + RFC 9221 Datagram 60fps 闭环压测与 Motion-to-Photon 分阶段 HUD）；实测 60fps / 3% 丢包下 **45/45 帧零过期解码、XOR FEC 恢复 11 包、10/10 HID 高优去重注入、码率自适应闭环收敛、Motion-to-Photon P50=15.38ms / P99=46.95ms**
+- [x] **Phase 4C（接入 W-ID 登录系统：用户自助管理自己的机器）**:
+  - `star-control/src/db.rs` & `web_machines.rs`: 新增持久化 `machines` 表（按 `owner_user_id` 强隔离，防越权 IDOR）与 W-ID 鉴权接口 `GET/POST /v1/machines`、`PATCH/DELETE /v1/machines/{id}`、`POST /v1/machines/{id}/connect`（一键下发 60s 远控唤醒邀请），以及最小权限单机令牌（仅存 SHA-256 哈希，不暴露用户 W-ID 令牌）的 `POST /v1/machines/heartbeat`
+  - `star-control/web/src/pages/Machines.tsx`: W-ID 登录后顶部导航新增 `Machines` 面板，支持查看自己名下设备在线状态/硬件编码器/P99 RTT、添加绑定机器（一次性复制 `star-remote host` 启动指令）、重命名、一键远控与解绑立即吊销
+  - `star-client/src/machines.rs` & `star-remote/src/host_daemon.rs`: 新增 `star machines list|add|rename|remove|connect`（复用 `star login` W-ID 登录态）与 `star-remote host --machine-token <TOK> --control <URL>` 被控守护进程（自动探测本机硬件编码器、心跳保活并自动接听主人发起的远控邀请）
+  - `star-client/src/main.rs` & `tunnel.rs`: 新增 Agent-ready `--output json` 单行机器可读就绪输出与 `star quick <PORT>` 一行临时隧道入口（默认 `auto` 优先 QUIC 回退 WSS）

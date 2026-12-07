@@ -98,6 +98,40 @@ export interface Agent {
   last_seen_secs_ago: number | null;
 }
 
+export interface Machine {
+  id: string;
+  name: string;
+  os: string | null;
+  arch: string | null;
+  hostname: string | null;
+  hw_encoder: string | null;
+  agent_id: string | null;
+  status: "online" | "offline";
+  last_seen: number | null;
+  last_rtt_p99_ms: number | null;
+  created_at: number;
+}
+
+export interface CreateMachineResponse {
+  machine: Machine;
+  machine_token: string;
+}
+
+export interface ConnectMachineResponse {
+  session_id: string;
+  session_token: string;
+  expires_in_secs: number;
+  machine: Machine;
+  stun_servers: string[];
+  relay: {
+    agent_id: string;
+    region: string;
+    ws_url: string;
+    quic_url?: string | null;
+    kcp_url?: string | null;
+  } | null;
+}
+
 export interface AuditEvent {
   id: number;
   ts: number;
@@ -238,6 +272,24 @@ async function postJson<T>(
   return (await res.json()) as T;
 }
 
+async function requestJson<T>(
+  method: "PATCH" | "DELETE",
+  url: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await fetch(url, {
+    method,
+    credentials: "include",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(text || `${url} → ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
 export type ClaimPendingResult =
   | { status: "none" }
   | { status: "success"; data: ClaimTunnelResponse }
@@ -282,6 +334,15 @@ export const api = {
   me: () => getJson<Me>("/v1/auth/me"),
   health: () => getJson<Health>("/v1/health"),
   tunnels: () => getJson<{ tunnels: Tunnel[]; total: number }>("/v1/tunnels"),
+  machines: () => getJson<{ machines: Machine[]; total: number }>("/v1/machines"),
+  createMachine: (name: string) =>
+    postJson<CreateMachineResponse>("/v1/machines", { name }),
+  renameMachine: (id: string, name: string) =>
+    requestJson<{ machine: Machine }>("PATCH", `/v1/machines/${id}`, { name }),
+  deleteMachine: (id: string) =>
+    requestJson<{ ok: boolean; deleted: string }>("DELETE", `/v1/machines/${id}`),
+  connectMachine: (id: string) =>
+    postJson<ConnectMachineResponse>(`/v1/machines/${id}/connect`, {}),
   audit: (limit = 100) =>
     getJson<{ events: AuditEvent[]; total: number }>(`/v1/audit?limit=${limit}`),
   agents: () => getJson<{ agents: Agent[]; total: number }>("/v1/agents"),

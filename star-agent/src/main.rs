@@ -136,6 +136,7 @@ async fn run_agent(config: AgentConfig) {
     // bind failure therefore fails closed to the established WS/TCP carriers.
     let quic_endpoint = start_quic_endpoint(&config);
     let kcp_server = start_kcp_server(&config).await;
+    let stun_socket = start_stun_reflector(&config).await;
 
     // Spawn expiry loop
     let expiry_registry = registry.clone();
@@ -191,6 +192,12 @@ async fn run_agent(config: AgentConfig) {
                 }
                 None
             },
+            stun_url: if stun_socket.is_some() {
+                config.advertise_stun.clone()
+            } else {
+                None
+            },
+            isp: config.isp.clone(),
         };
         let heartbeat_secs = config.heartbeat_secs;
         let reg = registry.clone();
@@ -229,8 +236,17 @@ async fn run_agent(config: AgentConfig) {
         });
     }
 
+    if let Some(socket) = stun_socket {
+        tokio::spawn(async move {
+            if let Err(error) = star_tunnel::p2p::run_reflector(socket).await {
+                tracing::error!(%error, "STUN address reflector stopped");
+            }
+        });
+    }
+
     let app = Router::new()
         .route("/v1/health", get(agent_health_check))
+        .route("/v1/probe", get(agent_probe_handler))
         .route("/ws", get(ws_upgrade_handler))
         .fallback(any(router::handle_http_proxy))
         .with_state(state)
@@ -304,14 +320,9 @@ fn start_quic_endpoint(config: &AgentConfig) -> Option<quinn::Endpoint> {
             return None;
         }
     };
-    let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
-    transport.max_idle_timeout(Some(
-        std::time::Duration::from_secs(90)
-            .try_into()
-            .expect("90 second QUIC timeout is valid"),
+    server_config.transport_config(Arc::new(
+        star_tunnel::transport::quic::star_quic_transport_config(),
     ));
-    server_config.transport_config(Arc::new(transport));
     let listen_addr = match listen.parse() {
         Ok(address) => address,
         Err(error) => {
@@ -447,6 +458,23 @@ async fn run_kcp_listener(mut server: KcpServer, state: Arc<AppState>) {
     }
 }
 
+async fn start_stun_reflector(config: &AgentConfig) -> Option<Arc<tokio::net::UdpSocket>> {
+    let listen = config.listen_stun.as_deref()?;
+    match tokio::net::UdpSocket::bind(listen).await {
+        Ok(socket) => {
+            tracing::info!(
+                listen_addr = %socket.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| listen.to_string()),
+                "STUN P2P address reflector listening"
+            );
+            Some(Arc::new(socket))
+        }
+        Err(error) => {
+            tracing::error!(listen, %error, "failed to bind STUN reflector");
+            None
+        }
+    }
+}
+
 async fn run_quic_listener(endpoint: quinn::Endpoint, state: Arc<AppState>) {
     while let Some(incoming) = endpoint.accept().await {
         let connection_state = state.clone();
@@ -477,6 +505,8 @@ struct AgentAnnouncement {
     tcp_url: Option<String>,
     quic_url: Option<String>,
     kcp_url: Option<String>,
+    stun_url: Option<String>,
+    isp: Option<String>,
 }
 
 async fn register_and_heartbeat(
@@ -503,6 +533,8 @@ async fn register_and_heartbeat(
                         tcp_url: announcement.tcp_url.as_deref(),
                         quic_url: announcement.quic_url.as_deref(),
                         kcp_url: announcement.kcp_url.as_deref(),
+                        stun_url: announcement.stun_url.as_deref(),
+                        isp: announcement.isp.as_deref(),
                     },
                     traceparent.as_deref(),
                 ),
@@ -544,6 +576,8 @@ async fn register_and_heartbeat(
         let traceparent = operation.traceparent();
         let active = registry.active_subdomains();
         let active_tunnel_ids = registry.active_control_tunnel_ids();
+        let active_tunnels = registry.tunnel_count() as u32;
+        let avg_rtt_p99_ms = registry.average_rtt_p99_ms();
         let mut response = Err("error");
         for attempt in 0..3 {
             response = match tokio::time::timeout(
@@ -552,6 +586,8 @@ async fn register_and_heartbeat(
                     &announcement.agent_id,
                     &active,
                     &active_tunnel_ids,
+                    active_tunnels,
+                    avg_rtt_p99_ms,
                     traceparent.as_deref(),
                 ),
             )
@@ -606,6 +642,16 @@ async fn agent_health_check(State(state): State<Arc<AppState>>) -> impl IntoResp
             "tunnels": state.registry.tunnel_count(),
         }),
     ))
+}
+
+async fn agent_probe_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    axum::Json(serde_json::json!({
+        "ok": true,
+        "agent_id": state.config.agent_id,
+        "region": state.config.region,
+        "tunnels": state.registry.tunnel_count(),
+        "server_time_ms": star_tunnel::metrics::now_millis(),
+    }))
 }
 
 async fn ws_upgrade_handler(
@@ -870,14 +916,29 @@ async fn handle_transport_connection_inner<T: star_tunnel::Transport>(
 
     let outcome = loop {
         match mux.recv_control().await {
-            Ok(ControlMessage::Heartbeat { metrics }) => {
-                registry.update_heartbeat(&tunnel_id, metrics);
+            Ok(ControlMessage::Heartbeat {
+                metrics,
+                client_ts_ms,
+                link_stats,
+            }) => {
+                if let Some(ref stats) = link_stats {
+                    state.telemetry.record_link_snapshot(
+                        stats.transport.as_deref().unwrap_or(mux.transport_name()),
+                        stats.rtt_ms,
+                        stats.rtt_p99_ms,
+                        stats.jitter_ms,
+                        stats.loss_ppm.unwrap_or(0),
+                        stats.datagram_drops.unwrap_or(0),
+                    );
+                }
+                registry.update_heartbeat(&tunnel_id, metrics, link_stats);
                 let _ = mux
                     .send_control(ControlMessage::HeartbeatAck {
                         server_time: std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs(),
+                        client_ts_ms,
                     })
                     .await;
             }

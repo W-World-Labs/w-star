@@ -3,7 +3,7 @@ use star_proto::Frame;
 use crate::error::TunnelError;
 
 /// Trait for physical connections that carry multiplexed frames.
-/// Implementations: WebSocket, raw TCP, QUIC.
+/// Implementations: WebSocket, raw TCP, QUIC, KCP/TLS.
 pub trait Transport: Send + 'static {
     fn send_frame(
         &mut self,
@@ -17,6 +17,40 @@ pub trait Transport: Send + 'static {
     fn is_alive(&self) -> bool;
 
     fn close(&mut self) -> impl std::future::Future<Output = Result<(), TunnelError>> + Send;
+
+    /// Short identifier for link metrics and telemetry (e.g. `"quic"`, `"kcp"`, `"tcp"`, `"ws"`).
+    fn transport_name(&self) -> &'static str {
+        "unknown"
+    }
+
+    /// Whether this carrier provides an unordered, unreliable datagram channel
+    /// (such as QUIC RFC 9221 DATAGRAM) immune to head-of-line blocking.
+    fn supports_unreliable_datagrams(&self) -> bool {
+        false
+    }
+
+    /// Maximum encoded Star frame size (header + payload) that fits in a single
+    /// unreliable datagram without IP fragmentation, if supported.
+    fn max_datagram_frame_size(&self) -> Option<usize> {
+        None
+    }
+
+    /// Send an encoded Star frame via the unreliable datagram channel when supported.
+    /// Carriers without native datagrams fall back to `send_frame`.
+    fn send_datagram_frame(
+        &mut self,
+        frame: Frame,
+    ) -> impl std::future::Future<Output = Result<(), TunnelError>> + Send {
+        self.send_frame(frame)
+    }
+
+    /// Receive the next inbound Star frame from any carrier lane (ordered stream
+    /// or unreliable datagram). Default delegates to `recv_frame`.
+    fn recv_next(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Frame, TunnelError>> + Send {
+        self.recv_frame()
+    }
 }
 
 /// In-memory transport for testing (loopback pair).
@@ -67,6 +101,10 @@ pub mod memory {
             self.alive = false;
             Ok(())
         }
+
+        fn transport_name(&self) -> &'static str {
+            "memory"
+        }
     }
 }
 
@@ -82,6 +120,7 @@ pub mod tcp {
 
     pub struct TcpTransport {
         stream: TcpStream,
+        read_buf: BytesMut,
         alive: bool,
     }
 
@@ -95,6 +134,7 @@ pub mod tcp {
         pub fn from_stream(stream: TcpStream) -> Self {
             Self {
                 stream,
+                read_buf: BytesMut::with_capacity(64 * 1024),
                 alive: true,
             }
         }
@@ -109,39 +149,24 @@ pub mod tcp {
         }
 
         async fn recv_frame(&mut self) -> Result<Frame, TunnelError> {
-            let mut header = [0u8; star_proto::FRAME_HEADER_LEN];
-            if let Err(error) = self.stream.read_exact(&mut header).await {
-                self.alive = false;
-                return if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                    Err(TunnelError::ConnectionClosed)
-                } else {
-                    Err(error.into())
-                };
+            loop {
+                if let Some(frame) =
+                    Frame::decode(&mut self.read_buf).map_err(TunnelError::Protocol)?
+                {
+                    return Ok(frame);
+                }
+                match self.stream.read_buf(&mut self.read_buf).await {
+                    Ok(0) => {
+                        self.alive = false;
+                        return Err(TunnelError::ConnectionClosed);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.alive = false;
+                        return Err(error.into());
+                    }
+                }
             }
-
-            let payload_len = u16::from_be_bytes([header[6], header[7]]) as usize;
-            let mut encoded = BytesMut::with_capacity(star_proto::FRAME_HEADER_LEN + payload_len);
-            encoded.extend_from_slice(&header);
-            encoded.resize(star_proto::FRAME_HEADER_LEN + payload_len, 0);
-            if payload_len > 0
-                && let Err(error) = self
-                    .stream
-                    .read_exact(&mut encoded[star_proto::FRAME_HEADER_LEN..])
-                    .await
-            {
-                self.alive = false;
-                return if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                    Err(TunnelError::ConnectionClosed)
-                } else {
-                    Err(error.into())
-                };
-            }
-
-            Frame::decode(&mut encoded)
-                .map_err(TunnelError::Protocol)?
-                .ok_or_else(|| {
-                    TunnelError::Transport("complete TCP frame failed to decode".to_string())
-                })
         }
 
         fn is_alive(&self) -> bool {
@@ -152,6 +177,10 @@ pub mod tcp {
             self.alive = false;
             self.stream.shutdown().await?;
             Ok(())
+        }
+
+        fn transport_name(&self) -> &'static str {
+            "tcp"
         }
     }
 
@@ -186,9 +215,13 @@ pub mod tcp {
 
             let transport = TcpTransport::connect(&addr.to_string()).await.unwrap();
             let mux = Multiplexer::client(transport);
-            mux.send_control(ControlMessage::Heartbeat { metrics: None })
-                .await
-                .unwrap();
+            mux.send_control(ControlMessage::Heartbeat {
+                metrics: None,
+                client_ts_ms: None,
+                link_stats: None,
+            })
+            .await
+            .unwrap();
             let mut logical = mux.open_stream().await.unwrap();
             logical.write(b"over raw tcp").await.unwrap();
             let mut buf = [0u8; 16];
@@ -202,17 +235,44 @@ pub mod tcp {
     }
 }
 
-/// TLS-authenticated QUIC transport. A single QUIC bidirectional stream carries
-/// the same Star frame sequence as raw TCP. QUIC still contributes encrypted,
-/// loss-tolerant UDP transport and connection migration, while Star retains one
-/// consistent multiplexing and authentication protocol across all carriers.
+/// TLS-authenticated QUIC transport with BBR congestion control, DPLPMTUD, and
+/// RFC 9221 unreliable DATAGRAM support. Reliable streams travel over the
+/// multiplexed QUIC bidirectional stream while real-time unreliable datagrams
+/// bypass stream ordering via QUIC DATAGRAM frames to eliminate HoL blocking.
 pub mod quic {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     use bytes::BytesMut;
     use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 
     use super::*;
+
+    /// Shared low-latency QUIC transport tuning used by both client and agent.
+    ///
+    /// - BBR congestion control limits router queue build-up (bufferbloat)
+    /// - 1200-byte initial MTU + DPLPMTUD avoids IP fragmentation on PPPoE/IPv6
+    /// - Bounded 256 KiB RFC 9221 datagram buffers allow HoL-free real-time UDP
+    /// - 5s keepalive + 15s idle timeout catches silent network blackholes fast
+    pub fn star_quic_transport_config() -> quinn::TransportConfig {
+        let mut transport = quinn::TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        transport.initial_mtu(1200);
+        transport.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
+        transport.datagram_receive_buffer_size(Some(256 * 1024));
+        transport.datagram_send_buffer_size(256 * 1024);
+        transport.keep_alive_interval(Some(Duration::from_secs(5)));
+        transport.max_idle_timeout(Some(
+            Duration::from_secs(15)
+                .try_into()
+                .expect("15 second QUIC timeout is valid"),
+        ));
+        transport.stream_receive_window((4 * 1024 * 1024u32).into());
+        transport.receive_window((8 * 1024 * 1024u32).into());
+        transport.send_window(4 * 1024 * 1024);
+        transport
+    }
 
     pub struct QuicTransport {
         // A client-created endpoint must remain alive for the connection. The
@@ -221,6 +281,7 @@ pub mod quic {
         connection: Connection,
         send: SendStream,
         recv: RecvStream,
+        read_buf: BytesMut,
         alive: bool,
     }
 
@@ -245,14 +306,7 @@ pub mod quic {
             let mut config = ClientConfig::try_with_platform_verifier().map_err(|error| {
                 TunnelError::Transport(format!("failed to load platform trust store: {error}"))
             })?;
-            let mut transport = quinn::TransportConfig::default();
-            transport.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
-            transport.max_idle_timeout(Some(
-                std::time::Duration::from_secs(90)
-                    .try_into()
-                    .expect("90 second QUIC timeout is valid"),
-            ));
-            config.transport_config(std::sync::Arc::new(transport));
+            config.transport_config(Arc::new(star_quic_transport_config()));
             Self::connect_with_config(remote, &server_name, config).await
         }
 
@@ -285,6 +339,7 @@ pub mod quic {
                 connection,
                 send,
                 recv,
+                read_buf: BytesMut::with_capacity(64 * 1024),
                 alive: true,
             })
         }
@@ -301,8 +356,13 @@ pub mod quic {
                 connection,
                 send,
                 recv,
+                read_buf: BytesMut::with_capacity(64 * 1024),
                 alive: true,
             })
+        }
+
+        pub fn connection(&self) -> &Connection {
+            &self.connection
         }
     }
 
@@ -337,31 +397,28 @@ pub mod quic {
         }
 
         async fn recv_frame(&mut self) -> Result<Frame, TunnelError> {
-            let mut header = [0u8; star_proto::FRAME_HEADER_LEN];
-            if let Err(error) = self.recv.read_exact(&mut header).await {
-                self.alive = false;
-                return Err(TunnelError::Transport(error.to_string()));
+            match recv_quic_stream_frame(&mut self.recv, &mut self.read_buf).await {
+                Ok(frame) => Ok(frame),
+                Err(error) => {
+                    self.alive = false;
+                    Err(error)
+                }
             }
+        }
 
-            let payload_len = u16::from_be_bytes([header[6], header[7]]) as usize;
-            let mut encoded = BytesMut::with_capacity(star_proto::FRAME_HEADER_LEN + payload_len);
-            encoded.extend_from_slice(&header);
-            encoded.resize(star_proto::FRAME_HEADER_LEN + payload_len, 0);
-            if payload_len > 0
-                && let Err(error) = self
-                    .recv
-                    .read_exact(&mut encoded[star_proto::FRAME_HEADER_LEN..])
-                    .await
-            {
+        async fn recv_next(&mut self) -> Result<Frame, TunnelError> {
+            let conn = &self.connection;
+            let recv = &mut self.recv;
+            let read_buf = &mut self.read_buf;
+            let result = tokio::select! {
+                biased;
+                dgram = recv_quic_datagram_frame(conn) => dgram,
+                frame = recv_quic_stream_frame(recv, read_buf) => frame,
+            };
+            if result.is_err() {
                 self.alive = false;
-                return Err(TunnelError::Transport(error.to_string()));
             }
-
-            Frame::decode(&mut encoded)
-                .map_err(TunnelError::Protocol)?
-                .ok_or_else(|| {
-                    TunnelError::Transport("complete QUIC frame failed to decode".into())
-                })
+            result
         }
 
         fn is_alive(&self) -> bool {
@@ -373,6 +430,79 @@ pub mod quic {
             let _ = self.send.finish();
             self.connection.close(0u32.into(), b"Star transport closed");
             Ok(())
+        }
+
+        fn transport_name(&self) -> &'static str {
+            "quic"
+        }
+
+        fn supports_unreliable_datagrams(&self) -> bool {
+            self.connection.max_datagram_size().is_some()
+        }
+
+        fn max_datagram_frame_size(&self) -> Option<usize> {
+            self.connection.max_datagram_size()
+        }
+
+        async fn send_datagram_frame(&mut self, frame: Frame) -> Result<(), TunnelError> {
+            let mut encoded =
+                BytesMut::with_capacity(star_proto::FRAME_HEADER_LEN + frame.payload.len());
+            frame.encode(&mut encoded);
+            let max_size = self.connection.max_datagram_size().unwrap_or(0);
+            if max_size >= encoded.len() {
+                match self.connection.send_datagram(encoded.freeze()) {
+                    Ok(()) => return Ok(()),
+                    Err(quinn::SendDatagramError::TooLarge) => {
+                        // Fall back to ordered stream for oversized frames.
+                    }
+                    Err(quinn::SendDatagramError::Disabled)
+                    | Err(quinn::SendDatagramError::UnsupportedByPeer) => {
+                        // Peer does not advertise RFC 9221 datagrams.
+                    }
+                    Err(quinn::SendDatagramError::ConnectionLost(error)) => {
+                        self.alive = false;
+                        return Err(TunnelError::Transport(error.to_string()));
+                    }
+                }
+            }
+            self.send_frame(frame).await
+        }
+    }
+
+    async fn recv_quic_stream_frame(
+        recv: &mut RecvStream,
+        read_buf: &mut BytesMut,
+    ) -> Result<Frame, TunnelError> {
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            if let Some(frame) = Frame::decode(read_buf).map_err(TunnelError::Protocol)? {
+                return Ok(frame);
+            }
+            match recv.read(&mut chunk).await {
+                Ok(Some(n)) => read_buf.extend_from_slice(&chunk[..n]),
+                Ok(None) => return Err(TunnelError::ConnectionClosed),
+                Err(error) => return Err(TunnelError::Transport(error.to_string())),
+            }
+        }
+    }
+
+    async fn recv_quic_datagram_frame(connection: &Connection) -> Result<Frame, TunnelError> {
+        if connection.max_datagram_size().is_none() {
+            return std::future::pending().await;
+        }
+        loop {
+            match connection.read_datagram().await {
+                Ok(data) => {
+                    let mut buf = BytesMut::from(data.as_ref());
+                    match Frame::decode(&mut buf) {
+                        Ok(Some(frame)) => return Ok(frame),
+                        Ok(None) | Err(_) => {
+                            tracing::debug!("ignoring malformed QUIC datagram frame");
+                        }
+                    }
+                }
+                Err(error) => return Err(TunnelError::Transport(error.to_string())),
+            }
         }
     }
 
@@ -392,16 +522,19 @@ pub mod quic {
             let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let cert = generated.cert.der().clone();
             let key = PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der());
-            let server =
+            let mut server =
                 quinn::ServerConfig::with_single_cert(vec![cert.clone()], key.into()).unwrap();
+            let transport = Arc::new(star_quic_transport_config());
+            server.transport_config(transport.clone());
 
             let mut roots = RootCertStore::empty();
             roots.add(cert).unwrap();
             let rustls = quinn::rustls::ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-            let client =
+            let mut client =
                 quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(rustls).unwrap()));
+            client.transport_config(transport);
             (server, client)
         }
 
@@ -429,9 +562,13 @@ pub mod quic {
                 .await
                 .unwrap();
             let mux = Multiplexer::client(transport);
-            mux.send_control(ControlMessage::Heartbeat { metrics: None })
-                .await
-                .unwrap();
+            mux.send_control(ControlMessage::Heartbeat {
+                metrics: None,
+                client_ts_ms: None,
+                link_stats: None,
+            })
+            .await
+            .unwrap();
             let mut logical = mux.open_stream().await.unwrap();
             logical.write(b"over quic").await.unwrap();
             let mut buf = [0u8; 16];
@@ -493,6 +630,7 @@ pub mod kcp {
 
     pub struct KcpTransport {
         stream: TlsStream<KcpStream>,
+        read_buf: BytesMut,
         alive: bool,
     }
 
@@ -542,6 +680,7 @@ pub mod kcp {
             .map_err(|error| TunnelError::Transport(error.to_string()))?;
             Ok(Self {
                 stream: stream.into(),
+                read_buf: BytesMut::with_capacity(64 * 1024),
                 alive: true,
             })
         }
@@ -560,23 +699,28 @@ pub mod kcp {
             .map_err(|error| TunnelError::Transport(error.to_string()))?;
             Ok(Self {
                 stream: stream.into(),
+                read_buf: BytesMut::with_capacity(64 * 1024),
                 alive: true,
             })
         }
     }
 
     /// Shared KCP tuning for both peers. A conservative 1200-byte MTU avoids
-    /// IP fragmentation on common IPv4/IPv6 paths; fast mode and larger windows
-    /// target interactive tunnel traffic while bounded channels retain
-    /// backpressure inside kcp-tokio.
+    /// IP fragmentation on common IPv4/IPv6 paths; fast mode and bounded
+    /// windows target interactive tunnel traffic while limiting late-evening
+    /// retransmission amplification.
     pub fn star_kcp_config() -> KcpConfig {
+        star_kcp_config_with(1200, 128, 128)
+    }
+
+    pub fn star_kcp_config_with(mtu: u32, snd_wnd: u32, rcv_wnd: u32) -> KcpConfig {
         KcpConfig::new()
             .fast_mode()
-            .window_size(128, 128)
-            .mtu(1200)
+            .window_size(snd_wnd.clamp(32, 512), rcv_wnd.clamp(32, 512))
+            .mtu(mtu.clamp(576, 1400))
             .stream_mode(true)
-            .connect_timeout(Duration::from_secs(10))
-            .keep_alive(Some(Duration::from_secs(15)))
+            .connect_timeout(Duration::from_secs(8))
+            .keep_alive(Some(Duration::from_secs(5)))
     }
 
     fn endpoint_server_name(authority: &str) -> Result<String, TunnelError> {
@@ -611,27 +755,24 @@ pub mod kcp {
         }
 
         async fn recv_frame(&mut self) -> Result<Frame, TunnelError> {
-            let mut header = [0u8; star_proto::FRAME_HEADER_LEN];
-            if let Err(error) = self.stream.read_exact(&mut header).await {
-                self.alive = false;
-                return if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                    Err(TunnelError::ConnectionClosed)
-                } else {
-                    Err(error.into())
-                };
+            loop {
+                if let Some(frame) =
+                    Frame::decode(&mut self.read_buf).map_err(TunnelError::Protocol)?
+                {
+                    return Ok(frame);
+                }
+                match self.stream.read_buf(&mut self.read_buf).await {
+                    Ok(0) => {
+                        self.alive = false;
+                        return Err(TunnelError::ConnectionClosed);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.alive = false;
+                        return Err(error.into());
+                    }
+                }
             }
-            let payload_len = u16::from_be_bytes([header[6], header[7]]) as usize;
-            let mut encoded = BytesMut::with_capacity(star_proto::FRAME_HEADER_LEN + payload_len);
-            encoded.extend_from_slice(&header);
-            encoded.resize(star_proto::FRAME_HEADER_LEN + payload_len, 0);
-            if payload_len > 0 {
-                self.stream
-                    .read_exact(&mut encoded[star_proto::FRAME_HEADER_LEN..])
-                    .await?;
-            }
-            Frame::decode(&mut encoded)
-                .map_err(TunnelError::Protocol)?
-                .ok_or_else(|| TunnelError::Transport("complete KCP frame failed to decode".into()))
         }
 
         fn is_alive(&self) -> bool {
@@ -642,6 +783,10 @@ pub mod kcp {
             self.alive = false;
             self.stream.shutdown().await?;
             Ok(())
+        }
+
+        fn transport_name(&self) -> &'static str {
+            "kcp"
         }
     }
 
@@ -702,9 +847,13 @@ pub mod kcp {
                 .await
                 .unwrap();
             let mux = Multiplexer::client(transport);
-            mux.send_control(ControlMessage::Heartbeat { metrics: None })
-                .await
-                .unwrap();
+            mux.send_control(ControlMessage::Heartbeat {
+                metrics: None,
+                client_ts_ms: None,
+                link_stats: None,
+            })
+            .await
+            .unwrap();
             let mut logical = mux.open_stream().await.unwrap();
             logical.write(b"over kcp tls").await.unwrap();
             let mut buf = [0u8; 16];

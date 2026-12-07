@@ -31,6 +31,24 @@ pub struct LoadMetrics {
     pub active_streams: Option<u32>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LinkStats {
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub rtt_ms: Option<f32>,
+    #[serde(default)]
+    pub rtt_p99_ms: Option<f32>,
+    #[serde(default)]
+    pub jitter_ms: Option<f32>,
+    #[serde(default)]
+    pub loss_ppm: Option<u32>,
+    #[serde(default)]
+    pub tx_queue_depth: Option<u32>,
+    #[serde(default)]
+    pub datagram_drops: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamProtocol {
@@ -47,6 +65,22 @@ pub enum CloseReason {
     Error,
     ServerShutdown,
     Evicted,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateKind {
+    Host,
+    Srflx,
+    Relay,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerCandidate {
+    pub addr: String,
+    pub kind: CandidateKind,
+    #[serde(default)]
+    pub priority: u32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,6 +107,10 @@ pub enum ControlMessage {
     Heartbeat {
         #[serde(default)]
         metrics: Option<LoadMetrics>,
+        #[serde(default)]
+        client_ts_ms: Option<u64>,
+        #[serde(default)]
+        link_stats: Option<LinkStats>,
     },
 
     // Server → Client
@@ -84,6 +122,8 @@ pub enum ControlMessage {
     },
     HeartbeatAck {
         server_time: u64,
+        #[serde(default)]
+        client_ts_ms: Option<u64>,
     },
     NewStream {
         stream_id: u32,
@@ -102,6 +142,22 @@ pub enum ControlMessage {
     Error {
         code: u16,
         message: String,
+    },
+
+    // P2P NAT traversal signaling (bidirectional)
+    P2pOffer {
+        session_id: String,
+        candidates: Vec<PeerCandidate>,
+        nonce: String,
+    },
+    P2pAnswer {
+        session_id: String,
+        candidates: Vec<PeerCandidate>,
+        nonce: String,
+    },
+    P2pFallback {
+        session_id: String,
+        reason: String,
     },
 }
 
@@ -151,11 +207,57 @@ mod tests {
                 pending_requests: Some(2),
                 active_streams: Some(5),
             }),
+            client_ts_ms: Some(1_730_000_000_123),
+            link_stats: Some(LinkStats {
+                transport: Some("quic".to_string()),
+                rtt_ms: Some(18.5),
+                rtt_p99_ms: Some(34.2),
+                jitter_ms: Some(2.1),
+                loss_ppm: Some(500),
+                tx_queue_depth: Some(3),
+                datagram_drops: Some(1),
+            }),
         };
 
         let encoded = msg.encode().unwrap();
         let decoded = ControlMessage::decode(&encoded).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn heartbeat_ack_preserves_client_timestamp_and_defaults_legacy() {
+        let ack = ControlMessage::HeartbeatAck {
+            server_time: 1_730_000_000,
+            client_ts_ms: Some(987_654),
+        };
+        let encoded = ack.encode().unwrap();
+        assert_eq!(ControlMessage::decode(&encoded).unwrap(), ack);
+
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum LegacyMsg {
+            Heartbeat { metrics: Option<LoadMetrics> },
+            HeartbeatAck { server_time: u64 },
+        }
+
+        let legacy_hb = rmp_serde::to_vec(&LegacyMsg::Heartbeat { metrics: None }).unwrap();
+        assert_eq!(
+            ControlMessage::decode(&legacy_hb).unwrap(),
+            ControlMessage::Heartbeat {
+                metrics: None,
+                client_ts_ms: None,
+                link_stats: None,
+            }
+        );
+
+        let legacy_ack = rmp_serde::to_vec(&LegacyMsg::HeartbeatAck { server_time: 42 }).unwrap();
+        assert_eq!(
+            ControlMessage::decode(&legacy_ack).unwrap(),
+            ControlMessage::HeartbeatAck {
+                server_time: 42,
+                client_ts_ms: None,
+            }
+        );
     }
 
     #[test]
@@ -181,5 +283,34 @@ mod tests {
         let encoded = msg.encode().unwrap();
         let decoded = ControlMessage::decode(&encoded).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn roundtrip_p2p_signaling_messages() {
+        let offer = ControlMessage::P2pOffer {
+            session_id: "sess-1".to_string(),
+            candidates: vec![
+                PeerCandidate {
+                    addr: "192.168.1.5:51000".to_string(),
+                    kind: CandidateKind::Host,
+                    priority: 100,
+                },
+                PeerCandidate {
+                    addr: "203.0.113.9:42001".to_string(),
+                    kind: CandidateKind::Srflx,
+                    priority: 200,
+                },
+            ],
+            nonce: "00112233445566778899aabbccddeeff".to_string(),
+        };
+        let encoded = offer.encode().unwrap();
+        assert_eq!(ControlMessage::decode(&encoded).unwrap(), offer);
+
+        let fallback = ControlMessage::P2pFallback {
+            session_id: "sess-1".to_string(),
+            reason: "symmetric_nat".to_string(),
+        };
+        let encoded_fb = fallback.encode().unwrap();
+        assert_eq!(ControlMessage::decode(&encoded_fb).unwrap(), fallback);
     }
 }
