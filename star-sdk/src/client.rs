@@ -10,6 +10,8 @@ use crate::error::SdkError;
 use crate::transport::SdkWsTransport;
 use crate::types::{TunnelHandle, TunnelInfo, TunnelOptions};
 
+const SETUP_STAGE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Star SDK client for programmatic tunnel creation.
 ///
 /// # Example
@@ -43,30 +45,55 @@ impl StarClient {
     }
 
     /// Create a tunnel that forwards traffic from the public URL to a local port.
+    /// Connection and registration each have a five-second deadline. Failed or
+    /// cancelled setup closes its transport; successful handles remain explicit-close.
     pub async fn create_tunnel(&self, opts: TunnelOptions) -> Result<TunnelHandle, SdkError> {
-        let mux = if self.server_url.starts_with("kcp://") {
-            let transport =
-                star_tunnel::transport::kcp::KcpTransport::connect_url(&self.server_url)
+        if opts.local_port == 0 {
+            return Err(SdkError::TunnelCreationFailed(
+                "local target port must be nonzero".to_string(),
+            ));
+        }
+        let connecting = async {
+            let mux = if self.server_url.starts_with("kcp://") {
+                let transport =
+                    star_tunnel::transport::kcp::KcpTransport::connect_url(&self.server_url)
+                        .await
+                        .map_err(SdkError::Tunnel)?;
+                Arc::new(Multiplexer::client(transport))
+            } else if self.server_url.starts_with("quic://") {
+                let transport =
+                    star_tunnel::transport::quic::QuicTransport::connect_url(&self.server_url)
+                        .await
+                        .map_err(SdkError::Tunnel)?;
+                Arc::new(Multiplexer::client(transport))
+            } else if let Some(tcp_addr) = self.server_url.strip_prefix("tcp://") {
+                let transport = star_tunnel::transport::tcp::TcpTransport::connect(tcp_addr)
                     .await
                     .map_err(SdkError::Tunnel)?;
-            Arc::new(Multiplexer::client(transport))
-        } else if self.server_url.starts_with("quic://") {
-            let transport =
-                star_tunnel::transport::quic::QuicTransport::connect_url(&self.server_url)
+                Arc::new(Multiplexer::client(transport))
+            } else {
+                let transport = SdkWsTransport::connect(&self.server_url)
                     .await
                     .map_err(SdkError::Tunnel)?;
-            Arc::new(Multiplexer::client(transport))
-        } else if let Some(tcp_addr) = self.server_url.strip_prefix("tcp://") {
-            let transport = star_tunnel::transport::tcp::TcpTransport::connect(tcp_addr)
-                .await
-                .map_err(SdkError::Tunnel)?;
-            Arc::new(Multiplexer::client(transport))
-        } else {
-            let transport = SdkWsTransport::connect(&self.server_url)
-                .await
-                .map_err(SdkError::Tunnel)?;
-            Arc::new(Multiplexer::client(transport))
+                Arc::new(Multiplexer::client(transport))
+            };
+            Ok::<_, SdkError>(mux)
         };
+        let mux = tokio::time::timeout(SETUP_STAGE_TIMEOUT, connecting)
+            .await
+            .map_err(|_| {
+                SdkError::ConnectionFailed("transport connection timed out after 5 seconds".into())
+            })??;
+
+        // Dropping the setup future also drops this sender. A bounded setup
+        // cannot leave its independent multiplexer loop running after cancellation.
+        let (setup_done, setup_status) = tokio::sync::oneshot::channel::<()>();
+        let cleanup_mux = mux.clone();
+        tokio::spawn(async move {
+            if setup_status.await.is_err() {
+                cleanup_mux.shutdown().await;
+            }
+        });
 
         // Register
         let register = ControlMessage::Register {
@@ -83,10 +110,17 @@ impl StarClient {
             requested_subdomain: opts.requested_subdomain.clone(),
         };
 
-        mux.send_control(register).await.map_err(SdkError::Tunnel)?;
-
-        // Wait for Assigned
-        let (tunnel_id, public_url) = match mux.recv_control().await.map_err(SdkError::Tunnel)? {
+        // Sending registration and waiting for Assigned share one deadline.
+        let registration = async {
+            mux.send_control(register).await?;
+            mux.recv_control().await
+        };
+        let response = tokio::time::timeout(SETUP_STAGE_TIMEOUT, registration)
+            .await
+            .map_err(|_| {
+                SdkError::TunnelCreationFailed("registration timed out after 5 seconds".into())
+            })??;
+        let (tunnel_id, public_url) = match response {
             ControlMessage::Assigned {
                 tunnel_id,
                 public_url,
@@ -143,6 +177,7 @@ impl StarClient {
             }
         });
 
+        let _ = setup_done.send(());
         Ok(TunnelHandle {
             tunnel_id,
             public_url,
