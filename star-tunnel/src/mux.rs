@@ -159,7 +159,7 @@ async fn stream_io<T>(
         biased;
         _ = async {
             if reset.wait_for(|reset| *reset).await.is_err() {
-                // A normal FIN drops the sender but still permits replies.
+                // Normal completion drops the sender without signaling a reset.
                 std::future::pending::<()>().await;
             }
         } => Err(TunnelError::StreamReset),
@@ -517,8 +517,10 @@ impl MuxStreamWriter {
 #[derive(Clone)]
 struct StreamEntry {
     reset: watch::Sender<bool>,
-    data_tx: mpsc::Sender<Bytes>,
+    // Retain reset signaling until both halves close. None means remote FIN.
+    data_tx: Option<mpsc::Sender<Bytes>>,
     dgram_q: Arc<DatagramQueue<Bytes>>,
+    local_closed: bool,
 }
 
 struct MuxState {
@@ -530,6 +532,11 @@ struct MuxState {
 }
 
 impl MuxState {
+    fn discard_closed_handles(&mut self) {
+        self.streams
+            .retain(|_, entry| entry.data_tx.is_some() || entry.reset.receiver_count() != 0);
+    }
+
     fn is_retired(&self, stream_id: u32) -> bool {
         let id = stream_id / 2;
         self.retired[(stream_id % 2) as usize]
@@ -660,6 +667,7 @@ impl Multiplexer {
         if self.closed.load(Ordering::Acquire) {
             return Err(TunnelError::ConnectionClosed);
         }
+        state.discard_closed_handles();
         if state.streams.len() >= state.max_streams {
             return Err(TunnelError::StreamLimitExceeded {
                 max: state.max_streams,
@@ -687,8 +695,9 @@ impl Multiplexer {
             stream_id,
             StreamEntry {
                 reset: reset_tx,
-                data_tx,
+                data_tx: Some(data_tx),
                 dgram_q: dgram_q.clone(),
+                local_closed: false,
             },
         );
 
@@ -858,9 +867,11 @@ impl Multiplexer {
         self.request_shutdown();
     }
 
-    /// Number of active streams.
+    /// Number of active streams, including half-closed streams that can reply.
     pub async fn stream_count(&self) -> usize {
-        self.state.lock().await.streams.len()
+        let mut state = self.state.lock().await;
+        state.discard_closed_handles();
+        state.streams.len()
     }
 
     pub fn metrics(&self) -> Arc<LinkMetrics> {
@@ -883,12 +894,26 @@ impl Multiplexer {
 async fn send_outbound_frame<T: Transport>(
     transport: &mut T,
     frame: Frame,
+    state: &Mutex<MuxState>,
 ) -> Result<(), TunnelError> {
+    let local_fin = (frame.header.frame_type == FrameType::Close
+        && !frame.header.flags.contains(FrameFlags::RST))
+    .then_some(frame.header.stream_id);
     if frame.is_unreliable() && transport.supports_unreliable_datagrams() {
-        transport.send_datagram_frame(frame).await
+        transport.send_datagram_frame(frame).await?;
     } else {
-        transport.send_frame(frame).await
+        transport.send_frame(frame).await?;
     }
+    if let Some(stream_id) = local_fin {
+        let mut state = state.lock().await;
+        if let Some(entry) = state.streams.get_mut(&stream_id) {
+            entry.local_closed = true;
+            if entry.data_tx.is_none() {
+                state.streams.remove(&stream_id);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -914,7 +939,10 @@ async fn run_event_loop<T: Transport>(
             // Drain high-priority frames (Control, Heartbeat, Close, HID input) first so
             // bulk stream traffic can never starve interactive control or input paths.
             if let Ok(frame) = priority_rx.try_recv() {
-                if send_outbound_frame(&mut transport, frame).await.is_err() {
+                if send_outbound_frame(&mut transport, frame, &state)
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 continue;
@@ -945,19 +973,19 @@ async fn run_event_loop<T: Transport>(
                 }
 
                 Some(frame) = priority_rx.recv() => {
-                    if send_outbound_frame(&mut transport, frame).await.is_err() {
+                    if send_outbound_frame(&mut transport, frame, &state).await.is_err() {
                         break;
                     }
                 }
 
                 Some(frame) = outbound.datagram_q.pop_async() => {
-                    if send_outbound_frame(&mut transport, frame).await.is_err() {
+                    if send_outbound_frame(&mut transport, frame, &state).await.is_err() {
                         break;
                     }
                 }
 
                 Some(frame) = normal_rx.recv() => {
-                    if send_outbound_frame(&mut transport, frame).await.is_err() {
+                    if send_outbound_frame(&mut transport, frame, &state).await.is_err() {
                         break;
                     }
                 }
@@ -988,7 +1016,9 @@ async fn run_event_loop<T: Transport>(
     };
     for (tx, dq) in entries {
         dq.close();
-        let _ = tx.try_send(Bytes::new());
+        if let Some(tx) = tx {
+            let _ = tx.try_send(Bytes::new());
+        }
     }
     drop(control_tx);
     drop(accept_tx);
@@ -1009,6 +1039,7 @@ async fn inbound_stream_entry(
     if let Some(entry) = state.streams.get(&stream_id) {
         return Ok(Some(entry.clone()));
     }
+    state.discard_closed_handles();
     if state.streams.len() >= state.max_streams {
         state.retire(stream_id)?;
         outbound.reset_stream(stream_id)?;
@@ -1020,8 +1051,9 @@ async fn inbound_stream_entry(
     let dgram_q = DatagramQueue::new(DATAGRAM_QUEUE_SIZE);
     let entry = StreamEntry {
         reset: reset_tx,
-        data_tx,
+        data_tx: Some(data_tx),
         dgram_q: dgram_q.clone(),
+        local_closed: false,
     };
     let stream = MuxStream {
         stream_id,
@@ -1069,7 +1101,9 @@ async fn dispatch_inbound_frame(
                 if let Ok(true) = entry.dgram_q.push_drop_oldest(frame.payload) {
                     metrics.record_datagram_drop();
                 }
-            } else if let Err(error) = entry.data_tx.try_send(frame.payload) {
+            } else if let Some(data_tx) = &entry.data_tx
+                && let Err(error) = data_tx.try_send(frame.payload)
+            {
                 let reason = match error {
                     mpsc::error::TrySendError::Full(_) => "data_tx full",
                     mpsc::error::TrySendError::Closed(_) => "data_tx closed",
@@ -1115,17 +1149,22 @@ async fn dispatch_inbound_frame(
             if stream_id == 0 {
                 return Err(TunnelError::ConnectionClosed);
             }
-            let entry = {
-                let mut state_guard = state.lock().await;
-                state_guard.retire(stream_id)?;
-                state_guard.streams.remove(&stream_id)
-            };
-            if let Some(entry) = entry {
+            let mut state = state.lock().await;
+            state.retire(stream_id)?;
+            if let Some(mut entry) = state.streams.remove(&stream_id) {
                 if frame.header.flags.contains(FrameFlags::RST) {
                     let _ = entry.reset.send(true);
+                } else {
+                    if let Some(tx) = entry.data_tx.take() {
+                        let _ = tx.try_send(Bytes::new());
+                    }
+                    entry.dgram_q.close();
+                    if !entry.local_closed {
+                        state.streams.insert(stream_id, entry);
+                    }
+                    return Ok(());
                 }
                 entry.dgram_q.close();
-                let _ = entry.data_tx.try_send(Bytes::new());
             }
         }
     }
