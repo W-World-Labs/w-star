@@ -36,6 +36,10 @@ Each viewer bridge accepts the first local UDP client and keeps replies bound to
 
 Host heartbeats follow a fixed cadence (`--heartbeat-secs`, 2–30 seconds, default 5); requests time out within the cadence or 10 seconds, whichever is shorter. The host reports online only after a successful control-plane acknowledgement. Ctrl+C cancels pending requests and closes all active bridges.
 
+## Agent probes
+
+`star probe --samples 5` ranks agents using complete HTTP probe responses. Samples include connection setup, server processing and body transfer; a successful sample requires the expected agent ID and a positive acknowledgement. HTTP errors, malformed replies and timeouts count as failed probes. The HTTP tunnel agent selector uses the same checks with two samples per candidate and considers latency, jitter and failures together. Cancelling selection also cancels its outstanding probes.
+
 ## Synthetic media benchmark
 
 Run `star-remote bench --frames 120 --fps 60 --bitrate-mbps 20 --loss-pct 3` to exercise real loopback QUIC, packet pacing, FEC, frame reassembly and recorded input. Supported bitrate is 1–100 Mbps and simulated video packet loss is 0–15%; frames and FPS must be positive. Loss is deterministic, not a model of burst loss or public-network conditions. The input lane is not subjected to this loss simulation.

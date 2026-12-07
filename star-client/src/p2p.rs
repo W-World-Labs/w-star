@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use star_proto::PeerCandidate;
-use star_tunnel::LinkMetrics;
 use star_tunnel::p2p::{bridge_direct_udp, gather_candidates, punch_udp_hole};
+use star_tunnel::{LinkMetrics, LinkSnapshot};
 use tokio::net::UdpSocket;
 
 #[derive(Debug, Clone)]
@@ -17,15 +17,56 @@ pub struct P2pBridgeOptions {
     pub stun_override: Option<String>,
 }
 
+/// Measure complete HTTP probe responses and reject an unexpected agent identity.
+pub(crate) async fn probe_agent(
+    http: &reqwest::Client,
+    probe_url: &str,
+    agent_id: &str,
+    samples: usize,
+) -> LinkSnapshot {
+    let metrics = LinkMetrics::with_window("http-probe", samples);
+    for _ in 0..samples {
+        metrics.record_probe_sent();
+        let start = Instant::now();
+        let response = async {
+            http.get(probe_url)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await
+        }
+        .await;
+        match response {
+            Ok(body)
+                if body["ok"].as_bool() == Some(true)
+                    && body["agent_id"].as_str() == Some(agent_id) =>
+            {
+                metrics.record_rtt(start.elapsed());
+            }
+            _ => {
+                metrics.record_probe_miss();
+            }
+        }
+    }
+    metrics.snapshot()
+}
+
 /// Probe all online agents listed by `{control_url}/v1/regions` and print a ranked
-/// RTT / P99 / Jitter / capability diagnostic table.
+/// HTTP response time / P99 / Jitter / capability diagnostic table.
 pub async fn run_probe(control_url: &str, samples: usize) -> anyhow::Result<()> {
     let samples = samples.clamp(1, 20);
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()?;
     let url = format!("{}/v1/regions", control_url.trim_end_matches('/'));
-    let body: serde_json::Value = http.get(&url).send().await?.json().await?;
+    let body: serde_json::Value = http
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     let regions = body
         .get("regions")
         .and_then(|v| v.as_array())
@@ -36,7 +77,7 @@ pub async fn run_probe(control_url: &str, samples: usize) -> anyhow::Result<()> 
         return Ok(());
     }
 
-    let mut tasks = Vec::with_capacity(regions.len());
+    let mut tasks = tokio::task::JoinSet::new();
     for r in regions {
         let agent_id = r
             .get("agent_id")
@@ -80,28 +121,15 @@ pub async fn run_probe(control_url: &str, samples: usize) -> anyhow::Result<()> 
             crate::ws_to_http(&ws_url).trim_end_matches('/')
         );
         let client = http.clone();
-        tasks.push(tokio::spawn(async move {
-            let metrics = LinkMetrics::with_window("probe", samples);
-            for _ in 0..samples {
-                metrics.record_probe_sent();
-                let t0 = Instant::now();
-                match client.get(&probe_url).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        metrics.record_rtt(t0.elapsed());
-                    }
-                    _ => {
-                        metrics.record_probe_miss();
-                    }
-                }
-            }
-            let snap = metrics.snapshot();
+        tasks.spawn(async move {
+            let snap = probe_agent(&client, &probe_url, &agent_id, samples).await;
             (agent_id, region, isp, caps_str, tunnels, snap)
-        }));
+        });
     }
 
     let mut rows = Vec::new();
-    for t in tasks {
-        if let Ok(row) = t.await {
+    while let Some(result) = tasks.join_next().await {
+        if let Ok(row) = result {
             rows.push(row);
         }
     }

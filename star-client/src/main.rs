@@ -409,16 +409,25 @@ async fn request_tunnel_token(
 }
 
 /// Concurrently probe online agents from `GET /v1/regions` via `/v1/probe`
-/// and return the lowest-latency healthy `agent_id`, if multiple agents exist.
+/// and return the healthy `agent_id` with the lowest latency/loss score.
 async fn probe_best_agent(control_url: &str, region_filter: Option<&str>) -> Option<String> {
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(1500))
         .build()
         .ok()?;
     let url = format!("{}/v1/regions", control_url.trim_end_matches('/'));
-    let body: serde_json::Value = http.get(&url).send().await.ok()?.json().await.ok()?;
+    let body: serde_json::Value = http
+        .get(&url)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
     let regions = body.get("regions")?.as_array()?;
-    let mut candidates: Vec<(String, String)> = regions
+    let candidates: Vec<(String, String)> = regions
         .iter()
         .filter_map(|r| {
             let agent_id = r.get("agent_id")?.as_str()?.to_string();
@@ -437,37 +446,24 @@ async fn probe_best_agent(control_url: &str, region_filter: Option<&str>) -> Opt
         })
         .collect();
 
-    if candidates.len() <= 1 {
-        return candidates.pop().map(|(id, _)| id);
-    }
-
-    let mut handles = Vec::with_capacity(candidates.len());
+    let mut tasks = tokio::task::JoinSet::new();
     for (agent_id, probe_url) in candidates {
         let client = http.clone();
-        handles.push(tokio::spawn(async move {
-            let mut best_ms: Option<f32> = None;
-            for _ in 0..2 {
-                let start = std::time::Instant::now();
-                if let Ok(resp) = client.get(&probe_url).send().await
-                    && resp.status().is_success()
-                {
-                    let ms = start.elapsed().as_secs_f32() * 1000.0;
-                    best_ms = Some(best_ms.map_or(ms, |prev| prev.min(ms)));
-                }
-            }
-            best_ms.map(|ms| (agent_id, ms))
-        }));
+        tasks.spawn(async move {
+            let snapshot = p2p::probe_agent(&client, &probe_url, &agent_id, 2).await;
+            (snapshot.sample_count > 0).then(|| (agent_id, snapshot.health_score()))
+        });
     }
 
     let mut scored = Vec::new();
-    for h in handles {
-        if let Ok(Some(item)) = h.await {
+    while let Some(result) = tasks.join_next().await {
+        if let Ok(Some(item)) = result {
             scored.push(item);
         }
     }
     scored.sort_by(|a, b| a.1.total_cmp(&b.1));
-    scored.first().map(|(id, ms)| {
-        tracing::info!(agent_id = %id, probe_rtt_ms = *ms, "probed lowest-latency agent");
+    scored.first().map(|(id, score)| {
+        tracing::info!(agent_id = %id, probe_score = *score, "selected agent by HTTP latency and probe failures");
         id.clone()
     })
 }
