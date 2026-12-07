@@ -40,7 +40,16 @@ use axum::{
     routing::{any, post},
 };
 use base64::Engine as _;
-use dav_server::{DavHandler, fakels::FakeLs, localfs::LocalFs};
+use dav_server::{
+    DavHandler,
+    davpath::DavPath,
+    fakels::FakeLs,
+    fs::{
+        DavDirEntry, DavFile, DavFileSystem, DavMetaData, FsError, FsFuture, FsStream, OpenOptions,
+        ReadDirMeta,
+    },
+    localfs::LocalFs,
+};
 
 /// Configuration for the embedded file-serving HTTP app.
 pub struct ServeConfig {
@@ -62,11 +71,134 @@ struct AppState {
     root: PathBuf,
     password: String,
     read_only: bool,
-    /// WebDAV handler. Its `LocalFs` backend is rooted at `root`, so the
-    /// filesystem confinement is built in: a WebDAV client can never address a
-    /// path outside the served directory. `FakeLs` advertises (no-op) lock
-    /// support so Finder / Windows Explorer / rclone mount cleanly.
+    /// WebDAV handler. ConfinedFs checks paths before delegating to LocalFs.
+    /// FakeLs advertises no-op locks for WebDAV client compatibility.
     dav: DavHandler,
+}
+
+/// Apply the same root boundary to every DAV operation, including recursive
+/// COPY and both paths of MOVE. A lexical LocalFs root alone follows symlinks.
+/// These path checks do not serialize changes made by other local processes.
+#[derive(Clone)]
+struct ConfinedFs {
+    root: PathBuf,
+    inner: Box<LocalFs>,
+}
+
+impl ConfinedFs {
+    async fn check(&self, path: &DavPath) -> Result<(), FsError> {
+        let relative = path.as_rel_ospath();
+        if relative.components().any(|part| {
+            !matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            return Err(FsError::Forbidden);
+        }
+        let mut candidate = self.root.join(relative);
+        loop {
+            match tokio::fs::canonicalize(&candidate).await {
+                Ok(resolved) => {
+                    return if resolved.starts_with(&self.root) {
+                        Ok(())
+                    } else {
+                        Err(FsError::Forbidden)
+                    };
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // New files are allowed under an existing confined parent;
+                    // a dangling symlink is not a new path and must not be followed.
+                    match tokio::fs::symlink_metadata(&candidate).await {
+                        Ok(_) => return Err(FsError::Forbidden),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    if candidate == self.root || !candidate.pop() {
+                        return Err(FsError::Forbidden);
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+impl DavFileSystem for ConfinedFs {
+    fn open<'a>(
+        &'a self,
+        path: &'a DavPath,
+        options: OpenOptions,
+    ) -> FsFuture<'a, Box<dyn DavFile>> {
+        Box::pin(async move {
+            self.check(path).await?;
+            self.inner.open(path, options).await
+        })
+    }
+
+    fn read_dir<'a>(
+        &'a self,
+        path: &'a DavPath,
+        _meta: ReadDirMeta,
+    ) -> FsFuture<'a, FsStream<Box<dyn DavDirEntry>>> {
+        Box::pin(async move {
+            self.check(path).await?;
+            // Directory entries must not dereference a link before its own
+            // filesystem operation passes check(). DAV already hides symlinks.
+            self.inner.read_dir(path, ReadDirMeta::DataSymlink).await
+        })
+    }
+
+    fn metadata<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, Box<dyn DavMetaData>> {
+        Box::pin(async move {
+            self.check(path).await?;
+            self.inner.metadata(path).await
+        })
+    }
+
+    fn symlink_metadata<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, Box<dyn DavMetaData>> {
+        Box::pin(async move {
+            self.check(path).await?;
+            self.inner.symlink_metadata(path).await
+        })
+    }
+
+    fn create_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.check(path).await?;
+            self.inner.create_dir(path).await
+        })
+    }
+
+    fn remove_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.check(path).await?;
+            self.inner.remove_dir(path).await
+        })
+    }
+
+    fn remove_file<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.check(path).await?;
+            self.inner.remove_file(path).await
+        })
+    }
+
+    fn rename<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.check(from).await?;
+            self.check(to).await?;
+            self.inner.rename(from, to).await
+        })
+    }
+
+    fn copy<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.check(from).await?;
+            self.check(to).await?;
+            self.inner.copy(from, to).await
+        })
+    }
 }
 
 // ─── §4 / §3.1 pure helpers (unit-tested) ───────────────────────────────────
@@ -583,11 +715,13 @@ fn percent_decode(s: &str) -> String {
 /// Two middleware layers wrap every route: the read-only gate (innermost) and
 /// Basic auth (outermost — runs first).
 fn build_router(cfg: &ServeConfig) -> Router {
-    // WebDAV handler: `LocalFs` rooted at the served dir (confinement built in),
-    // `FakeLs` for no-op locks so DAV clients (Finder/Explorer/rclone) mount
-    // cleanly. `LocalFs::new(base, public, case_insensitive, macos)`.
+    // Guard filesystem operations as well as request paths: recursive DAV
+    // operations and Destination headers must obey the same root boundary.
     let dav = DavHandler::builder()
-        .filesystem(LocalFs::new(cfg.dir.clone(), false, false, false))
+        .filesystem(Box::new(ConfinedFs {
+            root: cfg.dir.clone(),
+            inner: LocalFs::new(cfg.dir.clone(), false, false, false),
+        }))
         .locksystem(FakeLs::new())
         .build_handler();
 
