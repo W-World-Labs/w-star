@@ -56,6 +56,12 @@ Direct tunnel commands (`star <port>`, `tcp`, `udp`, `tunnel`, and `http --serve
 
 For control-plane tunnel commands, an explicit `--transport` takes precedence over `STAR_TRANSPORT`. When neither is set, `quick` uses `auto` (QUIC, then KCP when advertised, then WebSocket); other commands use WebSocket. `star quick --transport websocket` connects directly over WebSocket without attempting UDP transports first.
 
+## Rust SDK
+
+`StarClient` connects to an agent with a tunnel registration token. Connection and registration each have a 5-second deadline; failed or cancelled creation closes the connection. Active tunnels probe every 5 seconds, process heartbeat acknowledgements and server shutdown requests, and close after three consecutive missed acknowledgements. Call `TunnelHandle::close().await` to close the tunnel and wait for local forwarding tasks to stop. Dropping a successful handle retains the existing explicit-close behavior.
+
+`list_tunnels()` returns `SdkError::UnsupportedOperation`. Listing account tunnels uses `GET /v1/tunnels` on the control plane with W-ID user authentication; this agent client does not hold that URL or user credential.
+
 ## Agent probes
 
 `star probe --samples 5` ranks agents using complete HTTP probe responses. Samples include connection setup, server processing and body transfer; a successful sample requires the expected agent ID and a positive acknowledgement. HTTP errors, malformed replies and timeouts count as failed probes. The HTTP tunnel agent selector uses the same checks with two samples per candidate and considers latency, jitter and failures together. Cancelling selection also cancels its outstanding probes.

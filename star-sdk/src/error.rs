@@ -14,6 +14,9 @@ pub enum SdkError {
     #[error("tunnel not found: {0}")]
     TunnelNotFound(String),
 
+    #[error("unsupported operation: {0}")]
+    UnsupportedOperation(String),
+
     #[error("server error: [{code}] {message}")]
     ServerError { code: u16, message: String },
 

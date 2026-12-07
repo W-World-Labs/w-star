@@ -192,9 +192,12 @@ impl StarClient {
         })
     }
 
-    /// List active tunnels (requires server-side API support).
+    /// Listing requires a control-plane URL and W-ID user authentication, which
+    /// this agent client does not hold. Returns `SdkError::UnsupportedOperation`.
     pub async fn list_tunnels(&self) -> Result<Vec<TunnelInfo>, SdkError> {
-        // This would query the server's REST API
-        Ok(vec![])
+        Err(SdkError::UnsupportedOperation(
+            "list tunnels through GET /v1/tunnels on the control plane with W-ID user authentication"
+                .into(),
+        ))
     }
 }
