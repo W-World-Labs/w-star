@@ -7,7 +7,7 @@
 //! - **Adaptive overhead**: disabled below 0.5% loss, scales smoothly from 10% (10:1)
 //!   to 33% (3:1) redundancy as observed link loss climbs.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, VecDeque};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -160,7 +160,8 @@ pub struct FecStats {
 /// Zero-delay XOR block FEC decoder with bounded group memory.
 #[derive(Debug, Default)]
 pub struct FecDecoder {
-    groups: BTreeMap<u16, GroupState>,
+    groups: HashMap<u16, GroupState>,
+    group_order: VecDeque<u16>,
     stats: FecStats,
 }
 
@@ -187,35 +188,49 @@ impl FecDecoder {
         let orig_len = u16::from_be_bytes([raw[6], raw[7]]);
         let body = &raw[FEC_HEADER_LEN..];
 
-        if data_shards == 0 {
-            return Err(TunnelError::Transport("FEC data_shards cannot be 0".into()));
+        if !(1..=32).contains(&data_shards) || body.len() > u16::MAX as usize {
+            return Err(TunnelError::Transport(
+                "invalid FEC shard size or count".into(),
+            ));
+        }
+        match flags {
+            FLAG_DATA if index < data_shards && body.len() == orig_len as usize => {}
+            FLAG_PARITY if data_shards > 1 && index == data_shards => {}
+            _ => return Err(TunnelError::Transport("invalid FEC shard header".into())),
         }
 
         // Fast-path passthrough when FEC was disabled by sender (`data_shards == 1`).
         if flags == FLAG_DATA && data_shards == 1 {
-            if body.len() < orig_len as usize {
-                return Err(TunnelError::Transport("truncated FEC payload".into()));
-            }
             self.stats.data_received += 1;
             return Ok(vec![Bytes::copy_from_slice(&body[..orig_len as usize])]);
         }
 
+        // Evict by arrival order, not numeric ID: group IDs wrap at u16::MAX.
+        // Validate first so rejected packets cannot accumulate empty groups.
+        if !self.groups.contains_key(&group_id) {
+            if self.groups.len() == MAX_ACTIVE_GROUPS
+                && let Some(oldest) = self.group_order.pop_front()
+            {
+                self.groups.remove(&oldest);
+            }
+            self.group_order.push_back(group_id);
+        }
         let mut emitted = Vec::with_capacity(2);
         let group = self.groups.entry(group_id).or_insert_with(|| GroupState {
             data_shards,
             ..Default::default()
         });
+        if group.data_shards != data_shards {
+            return Err(TunnelError::Transport("inconsistent FEC group size".into()));
+        }
 
         match flags {
             FLAG_DATA => {
-                if index >= data_shards || body.len() < orig_len as usize {
-                    return Err(TunnelError::Transport("invalid FEC data shard".into()));
-                }
-                let payload = Bytes::copy_from_slice(&body[..orig_len as usize]);
                 if group.received.contains_key(&index) {
                     self.stats.duplicates_ignored += 1;
                     return Ok(emitted);
                 }
+                let payload = Bytes::copy_from_slice(body);
                 self.stats.data_received += 1;
                 group.received.insert(index, payload.clone());
                 emitted.push(payload);
@@ -262,14 +277,6 @@ impl FecDecoder {
                     self.stats.packets_recovered += 1;
                     emitted.push(recovered);
                 }
-            }
-        }
-
-        while self.groups.len() > MAX_ACTIVE_GROUPS {
-            if let Some((&oldest_key, _)) = self.groups.iter().next() {
-                self.groups.remove(&oldest_key);
-            } else {
-                break;
             }
         }
 
