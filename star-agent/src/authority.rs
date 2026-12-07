@@ -122,6 +122,12 @@ impl SubdomainAuthority for WDomainAuthority {
             .send()
             .await
             .map_err(|e| AuthorityError::Unavailable(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(AuthorityError::Unavailable(format!(
+                "authority verification returned HTTP {}",
+                resp.status()
+            )));
+        }
         let json: serde_json::Value = resp
             .json()
             .await
@@ -155,10 +161,16 @@ impl SubdomainAuthority for WDomainAuthority {
         if let Some(value) = traceparent {
             request = request.header("traceparent", value);
         }
-        request
+        let resp = request
             .send()
             .await
             .map_err(|e| AuthorityError::Unavailable(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(AuthorityError::Unavailable(format!(
+                "authority release returned HTTP {}",
+                resp.status()
+            )));
+        }
         Ok(())
     }
 }
