@@ -208,7 +208,7 @@ pub async fn run_quic_loopback_bench(cfg: BenchConfig) -> anyhow::Result<BenchRe
                 encoded.encode_done_ts_us,
                 &encoded.payload,
                 950,
-            );
+            )?;
 
             for slice in slices {
                 for fec_pkt in fec.encode(&slice)? {

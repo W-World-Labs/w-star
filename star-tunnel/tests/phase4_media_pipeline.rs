@@ -40,7 +40,8 @@ async fn end_to_end_60fps_video_fec_pacing_and_priority_hid_pipeline() {
             let cap_us = 1_000_000u64 + (frame_id as u64) * 16_666;
             let enc_done_us = cap_us + if is_key { 5_500 } else { 3_200 };
             let slices =
-                packetize_video_frame(frame_id, is_key, cap_us, enc_done_us, &raw_frame, 1000);
+                packetize_video_frame(frame_id, is_key, cap_us, enc_done_us, &raw_frame, 1000)
+                    .unwrap();
 
             for slice in slices {
                 for fec_pkt in fec.encode(&slice).unwrap() {

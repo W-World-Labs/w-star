@@ -18,6 +18,10 @@ use crate::{LinkSnapshot, MuxStreamWriter, TunnelError};
 pub const MEDIA_HEADER_LEN: usize = 24;
 pub const MEDIA_FLAG_KEYFRAME: u8 = 0x01;
 pub const MEDIA_FLAG_REDUNDANT: u8 = 0x02;
+pub const MAX_VIDEO_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const MAX_VIDEO_SLICE_BYTES: usize = 1100;
+const MAX_PENDING_FRAMES: usize = 8;
+const RECENT_FRAME_WINDOW: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -92,6 +96,11 @@ impl MediaPacketHeader {
         let frame_id = cursor.get_u32();
         let slice_idx = cursor.get_u16();
         let slice_count = cursor.get_u16();
+        if slice_count == 0 || slice_idx >= slice_count {
+            return Err(TunnelError::Transport(
+                "invalid media slice index/count".into(),
+            ));
+        }
         let cap_hi = cursor.get_u32() as u64;
         let cap_lo = cursor.get_u32() as u64;
         let capture_ts_us = (cap_hi << 32) | cap_lo;
@@ -118,6 +127,7 @@ impl MediaPacketHeader {
 }
 
 /// Split an encoded video frame into MTU-safe media packets ready for QUIC Datagram + FEC.
+/// Frames larger than 8 MiB are rejected rather than silently truncated.
 pub fn packetize_video_frame(
     frame_id: u32,
     is_keyframe: bool,
@@ -125,19 +135,26 @@ pub fn packetize_video_frame(
     encode_done_ts_us: u64,
     encoded_frame: &[u8],
     max_slice_payload: usize,
-) -> Vec<Bytes> {
-    let chunk_size = max_slice_payload.clamp(256, 1100);
+) -> Result<Vec<Bytes>, TunnelError> {
+    if encoded_frame.len() > MAX_VIDEO_FRAME_BYTES {
+        return Err(TunnelError::Protocol(
+            star_proto::ProtoError::PayloadTooLarge {
+                size: encoded_frame.len(),
+                max: MAX_VIDEO_FRAME_BYTES,
+            },
+        ));
+    }
+    let chunk_size = max_slice_payload.clamp(256, MAX_VIDEO_SLICE_BYTES);
     let slices: Vec<&[u8]> = if encoded_frame.is_empty() {
         vec![&[]]
     } else {
         encoded_frame.chunks(chunk_size).collect()
     };
-    let slice_count = slices.len().min(u16::MAX as usize) as u16;
+    let slice_count = slices.len() as u16;
     let flags = if is_keyframe { MEDIA_FLAG_KEYFRAME } else { 0 };
 
-    slices
+    Ok(slices
         .into_iter()
-        .take(slice_count as usize)
         .enumerate()
         .map(|(idx, chunk)| {
             MediaPacketHeader {
@@ -151,7 +168,7 @@ pub fn packetize_video_frame(
             }
             .encode(chunk)
         })
-        .collect()
+        .collect())
 }
 
 /// Send an interactive HID input event (mouse/keyboard/gamepad) on the highest-priority
@@ -200,18 +217,20 @@ struct PendingFrame {
     encode_done_ts_us: u64,
     slice_count: u16,
     first_rx_at: Instant,
+    payload_bytes: usize,
     slices: BTreeMap<u16, Bytes>,
 }
 
 /// Ultra-shallow adaptive jitter buffer and frame reassembler for 60–120fps streaming.
 ///
-/// Never accumulates more than `max_depth_ms` (capped at 33ms / 2 frames @ 60fps);
-/// incomplete stale frames older than `max_frame_age` are evicted immediately so
-/// decode/render always stays on the freshest possible frame.
+/// Holds at most eight incomplete frames (8 MiB each) and two completed frames.
+/// Frames older than 50ms are discarded; completed frames wait for a target
+/// delay capped at 33ms. Sequence comparisons support u32 wraparound.
 #[derive(Debug)]
 pub struct AdaptiveJitterBuffer {
     pending: BTreeMap<u32, PendingFrame>,
     ready: VecDeque<AssembledFrame>,
+    recent_frames: VecDeque<u32>,
     last_released_frame_id: Option<u32>,
     target_delay: Duration,
     max_frame_age: Duration,
@@ -224,6 +243,7 @@ impl AdaptiveJitterBuffer {
         Self {
             pending: BTreeMap::new(),
             ready: VecDeque::new(),
+            recent_frames: VecDeque::new(),
             last_released_frame_id: None,
             target_delay: Duration::ZERO,
             max_frame_age: Duration::from_millis(50),
@@ -248,6 +268,9 @@ impl AdaptiveJitterBuffer {
     /// shrinking to 0ms when link jitter is < 2ms.
     pub fn adapt_to_link(&mut self, snap: &LinkSnapshot) -> Duration {
         let jitter_ms = snap.jitter_ms.unwrap_or(0.0);
+        if !jitter_ms.is_finite() || jitter_ms < 0.0 {
+            return self.target_delay;
+        }
         let delay_ms = if jitter_ms < 2.0 {
             0.0
         } else {
@@ -260,16 +283,30 @@ impl AdaptiveJitterBuffer {
     /// Push one received video slice packet. Immediately moves completed frames
     /// to the ready queue and evicts expired stale frames.
     pub fn push_slice(&mut self, header: MediaPacketHeader, payload: Bytes) {
-        if header.kind != ChannelKind::Video || header.slice_count == 0 {
+        if header.kind != ChannelKind::Video
+            || header.slice_count == 0
+            || header.slice_idx >= header.slice_count
+            || payload.len() > MAX_VIDEO_SLICE_BYTES
+        {
             return;
         }
         if let Some(last) = self.last_released_frame_id
-            && header.frame_id <= last
+            && !frame_is_newer(header.frame_id, last)
         {
             return;
         }
 
         let now = Instant::now();
+        self.evict_stale(now);
+        if self.recent_frames.contains(&header.frame_id) {
+            return;
+        }
+        if !self.pending.contains_key(&header.frame_id)
+            && self.pending.len() == MAX_PENDING_FRAMES
+            && let Some((&oldest, _)) = self.pending.iter().min_by_key(|(_, f)| f.first_rx_at)
+        {
+            self.expire_pending(oldest);
+        }
         let entry = self
             .pending
             .entry(header.frame_id)
@@ -279,36 +316,56 @@ impl AdaptiveJitterBuffer {
                 encode_done_ts_us: header.encode_done_ts_us,
                 slice_count: header.slice_count,
                 first_rx_at: now,
+                payload_bytes: 0,
                 slices: BTreeMap::new(),
             });
-        entry.slices.entry(header.slice_idx).or_insert(payload);
+        if entry.slice_count != header.slice_count
+            || entry.is_keyframe != header.is_keyframe()
+            || entry.capture_ts_us != header.capture_ts_us
+            || entry.encode_done_ts_us != header.encode_done_ts_us
+            || entry.slices.contains_key(&header.slice_idx)
+        {
+            return;
+        }
+        if entry.payload_bytes + payload.len() > MAX_VIDEO_FRAME_BYTES {
+            self.expire_pending(header.frame_id);
+            return;
+        }
+        entry.payload_bytes += payload.len();
+        entry.slices.insert(header.slice_idx, payload);
 
         if entry.slices.len() == entry.slice_count as usize
             && let Some(done) = self.pending.remove(&header.frame_id)
         {
-            let total_len: usize = done.slices.values().map(|b| b.len()).sum();
-            let mut merged = BytesMut::with_capacity(total_len);
+            let mut merged = BytesMut::with_capacity(done.payload_bytes);
             for (_, slice) in done.slices {
                 merged.extend_from_slice(&slice);
             }
             self.frames_completed += 1;
-            self.ready.push_back(AssembledFrame {
-                frame_id: header.frame_id,
-                is_keyframe: done.is_keyframe,
-                capture_ts_us: done.capture_ts_us,
-                encode_done_ts_us: done.encode_done_ts_us,
-                first_rx_at: done.first_rx_at,
-                complete_rx_at: now,
-                payload: merged.freeze(),
-            });
+            self.remember_frame(header.frame_id);
+            let position = self
+                .ready
+                .iter()
+                .position(|frame| frame_is_newer(frame.frame_id, header.frame_id))
+                .unwrap_or(self.ready.len());
+            self.ready.insert(
+                position,
+                AssembledFrame {
+                    frame_id: header.frame_id,
+                    is_keyframe: done.is_keyframe,
+                    capture_ts_us: done.capture_ts_us,
+                    encode_done_ts_us: done.encode_done_ts_us,
+                    first_rx_at: done.first_rx_at,
+                    complete_rx_at: now,
+                    payload: merged.freeze(),
+                },
+            );
             // Keep ready queue ultra-shallow (at most 2 frames) to forbid bufferbloat.
             while self.ready.len() > 2 {
                 self.ready.pop_front();
                 self.frames_expired += 1;
             }
         }
-
-        self.evict_stale(now);
     }
 
     /// Pop the next ready frame whose jitter target delay has elapsed.
@@ -320,6 +377,7 @@ impl AdaptiveJitterBuffer {
             && let Some(frame) = self.ready.pop_front()
         {
             self.last_released_frame_id = Some(frame.frame_id);
+            self.evict_stale(now);
             return Some(frame);
         }
         None
@@ -327,11 +385,45 @@ impl AdaptiveJitterBuffer {
 
     fn evict_stale(&mut self, now: Instant) {
         let max_age = self.max_frame_age;
-        let before = self.pending.len();
-        self.pending
-            .retain(|_, f| now.duration_since(f.first_rx_at) <= max_age);
-        self.frames_expired += (before - self.pending.len()) as u64;
+        let last_released = self.last_released_frame_id;
+        let expired: Vec<u32> = self
+            .pending
+            .iter()
+            .filter(|(id, f)| {
+                now.duration_since(f.first_rx_at) > max_age
+                    || last_released.is_some_and(|last| !frame_is_newer(**id, last))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in expired {
+            self.expire_pending(id);
+        }
+        let before = self.ready.len();
+        self.ready.retain(|f| {
+            now.duration_since(f.first_rx_at) <= max_age
+                && last_released.is_none_or(|last| frame_is_newer(f.frame_id, last))
+        });
+        self.frames_expired += (before - self.ready.len()) as u64;
     }
+
+    fn expire_pending(&mut self, id: u32) {
+        if self.pending.remove(&id).is_some() {
+            self.frames_expired += 1;
+            self.remember_frame(id);
+        }
+    }
+
+    fn remember_frame(&mut self, id: u32) {
+        if self.recent_frames.len() == RECENT_FRAME_WINDOW {
+            self.recent_frames.pop_front();
+        }
+        self.recent_frames.push_back(id);
+    }
+}
+
+fn frame_is_newer(id: u32, previous: u32) -> bool {
+    let distance = id.wrapping_sub(previous);
+    distance != 0 && distance < (1 << 31)
 }
 
 impl Default for AdaptiveJitterBuffer {
@@ -434,7 +526,7 @@ mod tests {
     #[test]
     fn media_header_roundtrips_and_packetizes_slices() {
         let frame = vec![0x7e; 2600];
-        let pkts = packetize_video_frame(42, true, 1_000_000, 1_004_500, &frame, 1000);
+        let pkts = packetize_video_frame(42, true, 1_000_000, 1_004_500, &frame, 1000).unwrap();
         assert_eq!(pkts.len(), 3);
 
         let mut jb = AdaptiveJitterBuffer::new();
