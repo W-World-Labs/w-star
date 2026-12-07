@@ -37,19 +37,24 @@ struct Cli {
     port: Option<u16>,
 
     /// Star server URL (debug: direct WS, bypasses control-plane)
-    #[arg(long, env = "STAR_SERVER_URL")]
+    #[arg(
+        long,
+        env = "STAR_SERVER_URL",
+        global = true,
+        overrides_with = "server"
+    )]
     server: Option<String>,
 
     /// Authentication token (debug: bypasses W-ID login)
-    #[arg(long, env = "STAR_TOKEN")]
+    #[arg(long, env = "STAR_TOKEN", global = true, overrides_with = "token")]
     token: Option<String>,
 
     /// Preferred region
-    #[arg(long, short)]
+    #[arg(long, short, global = true, overrides_with = "region")]
     region: Option<String>,
 
     /// Request a specific subdomain (HTTP mode)
-    #[arg(long)]
+    #[arg(long, global = true, overrides_with = "subdomain")]
     subdomain: Option<String>,
 
     /// Physical tunnel transport selected from the control-plane agent endpoints.
@@ -94,17 +99,6 @@ enum Commands {
         /// Control-plane base URL (e.g. https://star.example.com)
         #[arg(long, env = "STAR_CONTROL_URL")]
         control: Option<String>,
-        /// Direct WS server URL (debug: skip control-plane token request)
-        #[arg(long, env = "STAR_SERVER_URL")]
-        server: Option<String>,
-        /// Debug auth token (bypasses W-ID; requires --server)
-        #[arg(long, env = "STAR_TOKEN")]
-        token: Option<String>,
-        #[arg(long, short)]
-        region: Option<String>,
-        /// Request a specific subdomain
-        #[arg(long)]
-        subdomain: Option<String>,
         /// Agent ID to use for this tunnel (default: picked by control from online agents)
         #[arg(long, env = "STAR_AGENT_ID")]
         agent_id: Option<String>,
@@ -129,9 +123,6 @@ enum Commands {
         /// Directory to serve (default: current working directory)
         #[arg(default_value = ".")]
         dir: Option<PathBuf>,
-        /// Connect token (per-tunnel; carries the domain)
-        #[arg(long, env = "STAR_TOKEN")]
-        token: Option<String>,
         /// Control-plane base URL (e.g. https://star.example.com)
         #[arg(long, env = "STAR_CONTROL_URL")]
         control: Option<String>,
@@ -148,12 +139,6 @@ enum Commands {
         /// Local port to expose
         #[arg(value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
-        #[arg(long, env = "STAR_SERVER_URL")]
-        server: Option<String>,
-        #[arg(long, env = "STAR_TOKEN")]
-        token: Option<String>,
-        #[arg(long, short)]
-        region: Option<String>,
     },
 
     /// Expose a local UDP port
@@ -161,18 +146,13 @@ enum Commands {
         /// Local port to expose
         #[arg(value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
-        #[arg(long, env = "STAR_SERVER_URL")]
-        server: Option<String>,
-        #[arg(long, env = "STAR_TOKEN")]
-        token: Option<String>,
-        #[arg(long, short)]
-        region: Option<String>,
     },
 
     /// Save a debug authentication token (bypasses W-ID — use `star login` instead)
     Authtoken {
         /// Your Star authentication token
-        token: String,
+        #[arg(value_name = "TOKEN")]
+        value: String,
     },
 
     /// Configuration helpers
@@ -187,38 +167,24 @@ enum Commands {
         port: u16,
         #[arg(long, default_value = "tcp", value_parser = ["tcp", "udp", "http"])]
         proto: String,
-        #[arg(long, env = "STAR_SERVER_URL")]
-        server: Option<String>,
-        #[arg(long, env = "STAR_TOKEN")]
-        token: Option<String>,
-        #[arg(long, short)]
-        region: Option<String>,
-        #[arg(long)]
-        subdomain: Option<String>,
     },
 
     /// List active tunnels on the server
     Status {
         #[arg(long, env = "STAR_CONTROL_URL")]
         control: Option<String>,
-        #[arg(long, env = "STAR_SERVER_URL")]
-        server: Option<String>,
     },
 
     /// List available regions
     Regions {
         #[arg(long, env = "STAR_CONTROL_URL")]
         control: Option<String>,
-        #[arg(long, env = "STAR_SERVER_URL")]
-        server: Option<String>,
     },
 
     /// Probe all online agents and print ranked RTT / P99 / Jitter / capability metrics
     Probe {
         #[arg(long, env = "STAR_CONTROL_URL")]
         control: Option<String>,
-        #[arg(long, env = "STAR_SERVER_URL")]
-        server: Option<String>,
         /// Number of probe samples per agent (default 5)
         #[arg(long, default_value_t = 5)]
         samples: usize,
@@ -289,8 +255,6 @@ enum P2pAction {
         port: u16,
         #[arg(long, env = "STAR_CONTROL_URL")]
         control: Option<String>,
-        #[arg(long, short)]
-        region: Option<String>,
         /// Optional STUN reflector override (`host:port` or `udp://host:port`)
         #[arg(long)]
         stun: Option<String>,
@@ -330,7 +294,10 @@ enum ConfigAction {
     /// Set the default server URL
     SetServer { url: String },
     /// Set the default region
-    SetRegion { region: String },
+    SetRegion {
+        #[arg(value_name = "REGION")]
+        value: String,
+    },
     /// Show current configuration
     Show,
 }
@@ -870,14 +837,13 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::Http {
             port,
             control,
-            server,
-            token,
-            region,
-            subdomain,
             agent_id,
             temp,
         }) => {
-            let region = region.or(cli.region).or_else(|| saved.region.clone());
+            let server = cli.server;
+            let token = cli.token;
+            let subdomain = cli.subdomain;
+            let region = cli.region.or_else(|| saved.region.clone());
             let control_url = effective_http_server(control, server.clone(), &saved);
             match select_http_path(server.is_some(), token.is_some(), temp) {
                 // Debug mode: --server + --token bypasses control plane entirely.
@@ -1084,7 +1050,6 @@ async fn main() -> anyhow::Result<()> {
         // ── star serve ──────────────────────────────────────────────────
         Some(Commands::Serve {
             dir,
-            token,
             control,
             password,
             read_only,
@@ -1101,7 +1066,7 @@ async fn main() -> anyhow::Result<()> {
 
             // A connect token is mandatory: it carries the tunnel's domain and
             // is the credential the agent verifies. (`--token` or STAR_TOKEN.)
-            let token = match token.or_else(|| std::env::var("STAR_TOKEN").ok()) {
+            let token = match cli.token {
                 Some(t) if !t.is_empty() => t,
                 _ => {
                     eprintln!("--token (or STAR_TOKEN) is required");
@@ -1141,13 +1106,8 @@ async fn main() -> anyhow::Result<()> {
         }
 
         // ── star tcp / udp (debug/direct mode) ─────────────────────────
-        Some(Commands::Tcp {
-            port,
-            server,
-            token,
-            region,
-        }) => {
-            let ctx = DebugCtx::new(server, token, region.or(cli.region), None, &saved);
+        Some(Commands::Tcp { port }) => {
+            let ctx = DebugCtx::new(cli.server, cli.token, cli.region, None, &saved);
             start_debug_tunnel(
                 port,
                 star_proto::message::TunnelProtocol::Tcp,
@@ -1156,13 +1116,8 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
         }
-        Some(Commands::Udp {
-            port,
-            server,
-            token,
-            region,
-        }) => {
-            let ctx = DebugCtx::new(server, token, region.or(cli.region), None, &saved);
+        Some(Commands::Udp { port }) => {
+            let ctx = DebugCtx::new(cli.server, cli.token, cli.region, None, &saved);
             start_debug_tunnel(
                 port,
                 star_proto::message::TunnelProtocol::Udp,
@@ -1171,21 +1126,14 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
         }
-        Some(Commands::Tunnel {
-            port,
-            proto,
-            server,
-            token,
-            region,
-            subdomain,
-        }) => {
+        Some(Commands::Tunnel { port, proto }) => {
             let protocol = parse_proto(&proto);
-            let ctx = DebugCtx::new(server, token, region.or(cli.region), subdomain, &saved);
+            let ctx = DebugCtx::new(cli.server, cli.token, cli.region, cli.subdomain, &saved);
             start_debug_tunnel(port, protocol, ctx, output_format).await?;
         }
 
         // ── star authtoken (debug) ──────────────────────────────────────
-        Some(Commands::Authtoken { token }) => {
+        Some(Commands::Authtoken { value: token }) => {
             if let Err(e) = config::StarConfig::set_authtoken(&token) {
                 eprintln!("Failed to save authtoken: {}", e);
                 std::process::exit(1);
@@ -1200,7 +1148,7 @@ async fn main() -> anyhow::Result<()> {
                     std::process::exit(1);
                 }
             }
-            ConfigAction::SetRegion { region } => {
+            ConfigAction::SetRegion { value: region } => {
                 let result = config::StarConfig::try_load().and_then(|mut cfg| {
                     cfg.region = Some(region);
                     cfg.save()
@@ -1218,8 +1166,8 @@ async fn main() -> anyhow::Result<()> {
         },
 
         // ── star status ─────────────────────────────────────────────────
-        Some(Commands::Status { control, server }) => {
-            let base = effective_http_server(control, server, &saved);
+        Some(Commands::Status { control }) => {
+            let base = effective_http_server(control, cli.server, &saved);
             let url = format!("{}/v1/tunnels", base.trim_end_matches('/'));
             let token = login::load_token()
                 .ok_or_else(|| anyhow::anyhow!("Not logged in. Run `star login` first."))?;
@@ -1228,20 +1176,16 @@ async fn main() -> anyhow::Result<()> {
         }
 
         // ── star regions ────────────────────────────────────────────────
-        Some(Commands::Regions { control, server }) => {
-            let base = effective_http_server(control, server, &saved);
+        Some(Commands::Regions { control }) => {
+            let base = effective_http_server(control, cli.server, &saved);
             let url = format!("{}/v1/regions", base.trim_end_matches('/'));
             let body = get_control_json(&url, None).await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
 
         // ── star probe ──────────────────────────────────────────────────
-        Some(Commands::Probe {
-            control,
-            server,
-            samples,
-        }) => {
-            let base = effective_http_server(control, server, &saved);
+        Some(Commands::Probe { control, samples }) => {
+            let base = effective_http_server(control, cli.server, &saved);
             if let Err(e) = p2p::run_probe(&base, samples).await {
                 eprintln!("Probe failed: {e}");
                 std::process::exit(1);
@@ -1253,7 +1197,6 @@ async fn main() -> anyhow::Result<()> {
             P2pAction::Host {
                 port,
                 control,
-                region,
                 stun,
                 bitrate_mbps,
                 no_fec,
@@ -1272,7 +1215,7 @@ async fn main() -> anyhow::Result<()> {
                     stun_override: stun,
                 };
                 if let Err(e) =
-                    p2p::run_p2p_host(port, &control_url, &w_id_token, region.as_deref(), opts)
+                    p2p::run_p2p_host(port, &control_url, &w_id_token, cli.region.as_deref(), opts)
                         .await
                 {
                     eprintln!("P2P host failed: {e}");
