@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, mpsc};
 
 use bytes::Bytes;
@@ -565,6 +566,93 @@ impl Multiplexer {
         let payload = msg.encode().map_err(TunnelError::Protocol)?;
         let frame = Frame::new_control(payload).map_err(TunnelError::Protocol)?;
         self.outbound.send_priority(frame).await
+    }
+
+    /// Probe link health with correlated acknowledgments and bounded sends.
+    /// This must be the sole control-message consumer after registration.
+    /// Returns on shutdown, a closed channel, or `max_misses` consecutive timeouts;
+    /// the caller then closes the multiplexer. The interval must be nonzero.
+    pub async fn run_heartbeat_probe_loop(&self, interval: Duration, max_misses: u32) {
+        let metrics = self.metrics();
+        let mut ticks = tokio::time::interval(interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_sent_ms: u64 = 0;
+        loop {
+            ticks.tick().await;
+
+            let sent_ms = crate::metrics::now_millis().max(last_sent_ms.saturating_add(1));
+            last_sent_ms = sent_ms;
+            let sent_at = Instant::now();
+            let snap = metrics.snapshot();
+            metrics.record_probe_sent();
+
+            let msg = ControlMessage::Heartbeat {
+                metrics: None,
+                client_ts_ms: Some(sent_ms),
+                link_stats: Some(snap.to_proto()),
+            };
+            let probe = async {
+                self.send_control(msg).await?;
+                self.wait_for_heartbeat_ack(sent_ms).await
+            };
+            match tokio::time::timeout(interval, probe).await {
+                Ok(Ok(true)) => {
+                    metrics.record_rtt(sent_at.elapsed());
+                    let updated = metrics.snapshot();
+                    tracing::debug!(
+                        transport = %updated.transport,
+                        rtt_ms = updated.rtt_ewma_ms.unwrap_or(0.0),
+                        p99_ms = updated.rtt_p99_ms.unwrap_or(0.0),
+                        jitter_ms = updated.jitter_ms.unwrap_or(0.0),
+                        loss_ppm = updated.loss_ppm,
+                        dgram_drops = updated.datagram_drops,
+                        "link heartbeat ack"
+                    );
+                }
+                Ok(Ok(false)) => {
+                    // Server requested graceful shutdown.
+                    break;
+                }
+                Ok(Err(_)) => {
+                    // Control channel closed.
+                    break;
+                }
+                Err(_) => {
+                    let misses = metrics.record_probe_miss();
+                    tracing::warn!(
+                        misses,
+                        max_misses,
+                        transport = metrics.transport_name(),
+                        "heartbeat ack timed out"
+                    );
+                    if metrics.is_blackholed(max_misses) {
+                        tracing::warn!(
+                            transport = metrics.transport_name(),
+                            misses,
+                            "link blackhole detected; triggering fast failover"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn wait_for_heartbeat_ack(&self, sent_ms: u64) -> Result<bool, TunnelError> {
+        loop {
+            match self.recv_control().await? {
+                ControlMessage::HeartbeatAck { client_ts_ms, .. }
+                    if client_ts_ms.is_none_or(|echo| echo == sent_ms) =>
+                {
+                    return Ok(true);
+                }
+                ControlMessage::Shutdown { reason } => {
+                    tracing::warn!(%reason, "server initiated tunnel shutdown");
+                    return Ok(false);
+                }
+                _ => continue,
+            }
+        }
     }
 
     /// Send a heartbeat frame on the high-priority lane.

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use star_proto::ControlMessage;
 use star_proto::message::{ClientMetadata, TunnelProtocol};
@@ -128,7 +128,9 @@ pub async fn run_tunnel_with_options(
         attempt = 0;
         let mux_heartbeat = mux.clone();
         let heartbeat_task = async move {
-            run_heartbeat_probe_loop(mux_heartbeat, heartbeat_interval, max_misses).await;
+            mux_heartbeat
+                .run_heartbeat_probe_loop(heartbeat_interval, max_misses)
+                .await;
         };
 
         let mux_accept = mux.clone();
@@ -190,94 +192,6 @@ pub async fn run_tunnel_with_options(
         );
         attempt = attempt.saturating_add(1);
         tokio::time::sleep(retry_delay).await;
-    }
-}
-
-/// Active heartbeat probe loop: measures exact RTT/P99/Jitter via echoed
-/// timestamps and trips fast blackhole failover after `max_misses` timeouts.
-async fn run_heartbeat_probe_loop(mux: Arc<Multiplexer>, interval: Duration, max_misses: u32) {
-    let metrics = mux.metrics();
-    let mut ticks = tokio::time::interval(interval);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_sent_ms: u64 = 0;
-    loop {
-        ticks.tick().await;
-
-        let sent_ms = star_tunnel::metrics::now_millis().max(last_sent_ms.saturating_add(1));
-        last_sent_ms = sent_ms;
-        let sent_at = Instant::now();
-        let snap = metrics.snapshot();
-        metrics.record_probe_sent();
-
-        let msg = ControlMessage::Heartbeat {
-            metrics: None,
-            client_ts_ms: Some(sent_ms),
-            link_stats: Some(snap.to_proto()),
-        };
-        let probe = async {
-            mux.send_control(msg).await?;
-            wait_for_heartbeat_ack(&mux, sent_ms).await
-        };
-        match tokio::time::timeout(interval, probe).await {
-            Ok(Ok(true)) => {
-                metrics.record_rtt(sent_at.elapsed());
-                let updated = metrics.snapshot();
-                tracing::debug!(
-                    transport = %updated.transport,
-                    rtt_ms = updated.rtt_ewma_ms.unwrap_or(0.0),
-                    p99_ms = updated.rtt_p99_ms.unwrap_or(0.0),
-                    jitter_ms = updated.jitter_ms.unwrap_or(0.0),
-                    loss_ppm = updated.loss_ppm,
-                    dgram_drops = updated.datagram_drops,
-                    "link heartbeat ack"
-                );
-            }
-            Ok(Ok(false)) => {
-                // Server requested graceful shutdown.
-                break;
-            }
-            Ok(Err(_)) => {
-                // Control channel closed.
-                break;
-            }
-            Err(_) => {
-                let misses = metrics.record_probe_miss();
-                tracing::warn!(
-                    misses,
-                    max_misses,
-                    transport = metrics.transport_name(),
-                    "heartbeat ack timed out"
-                );
-                if metrics.is_blackholed(max_misses) {
-                    tracing::warn!(
-                        transport = metrics.transport_name(),
-                        misses,
-                        "link blackhole detected; triggering fast failover"
-                    );
-                    break;
-                }
-            }
-        }
-    }
-}
-
-async fn wait_for_heartbeat_ack(
-    mux: &Multiplexer,
-    sent_ms: u64,
-) -> Result<bool, star_tunnel::TunnelError> {
-    loop {
-        match mux.recv_control().await? {
-            ControlMessage::HeartbeatAck { client_ts_ms, .. }
-                if client_ts_ms.is_none_or(|echo| echo == sent_ms) =>
-            {
-                return Ok(true);
-            }
-            ControlMessage::Shutdown { reason } => {
-                tracing::warn!(%reason, "server initiated tunnel shutdown");
-                return Ok(false);
-            }
-            _ => continue,
-        }
     }
 }
 
@@ -503,6 +417,7 @@ fn websocket_endpoint(server_url: &str) -> String {
 mod tests {
     use super::*;
     use star_tunnel::transport::memory;
+    use std::time::Instant;
 
     #[test]
     fn websocket_endpoint_accepts_origin_or_explicit_path() {
@@ -530,7 +445,8 @@ mod tests {
         let mux = Arc::new(Multiplexer::client(a));
 
         let start = Instant::now();
-        run_heartbeat_probe_loop(mux.clone(), Duration::from_millis(25), 2).await;
+        mux.run_heartbeat_probe_loop(Duration::from_millis(25), 2)
+            .await;
         let elapsed = start.elapsed();
 
         assert!(
@@ -570,7 +486,9 @@ mod tests {
                 .await;
         });
 
-        run_heartbeat_probe_loop(client_mux.clone(), Duration::from_millis(20), 3).await;
+        client_mux
+            .run_heartbeat_probe_loop(Duration::from_millis(20), 3)
+            .await;
         responder.await.unwrap();
 
         let snap = client_mux.metrics().snapshot();

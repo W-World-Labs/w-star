@@ -139,17 +139,10 @@ impl StarClient {
         // Spawn heartbeat task
         let mux_hb = mux.clone();
         let heartbeat_task = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let msg = ControlMessage::Heartbeat {
-                    metrics: None,
-                    client_ts_ms: Some(star_tunnel::metrics::now_millis()),
-                    link_stats: Some(mux_hb.metrics().snapshot().to_proto()),
-                };
-                if mux_hb.send_control(msg).await.is_err() {
-                    break;
-                }
-            }
+            mux_hb
+                .run_heartbeat_probe_loop(Duration::from_secs(5), 3)
+                .await;
+            mux_hb.shutdown().await;
         });
 
         // Spawn accept task (forwards incoming streams to local port)
