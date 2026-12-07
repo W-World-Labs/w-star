@@ -195,7 +195,7 @@ pub async fn handle_http_proxy(
             if head_bytes > MAX_HEAD {
                 break None;
             }
-            let Some((status, headers, chunked)) = parse_response_head(&head_buf[..end]) else {
+            let Some((status, headers, framing)) = parse_response_head(&head_buf[..end]) else {
                 break None;
             };
             if status.is_informational() {
@@ -210,7 +210,7 @@ pub async fn handle_http_proxy(
             break Some((
                 status,
                 headers,
-                chunked,
+                framing,
                 Bytes::copy_from_slice(&head_buf[end..]),
             ));
         }
@@ -222,7 +222,7 @@ pub async fn handle_http_proxy(
             Ok(n) => head_buf.extend_from_slice(&tmp[..n]),
         }
     };
-    let Some((status, resp_headers, is_chunked, leftover)) = parsed else {
+    let Some((status, resp_headers, framing, leftover)) = parsed else {
         let _ = swriter.shutdown().await;
         return (
             StatusCode::BAD_GATEWAY,
@@ -231,7 +231,11 @@ pub async fn handle_http_proxy(
             .into_response();
     };
 
-    // Producer task: emit the leftover + drain the tunnel to EOF into the body
+    let no_body = method == Method::HEAD
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED;
+
+    // Producer task: emit the body according to its framing into the body
     // channel, counting bytes; on completion emit the observe-only audit record
     // (full round-trip latency) and release the tunnel stream. The response
     // returns immediately and its body streams from `rx` — never buffered here.
@@ -247,11 +251,14 @@ pub async fn handle_http_proxy(
     let audit_host = host.clone();
     tokio::spawn(async move {
         let mut resp_bytes: u64 = 0;
-        if is_chunked {
-            let mut decoder = crate::dechunker::ChunkDecoder::default();
-            let mut acc = bytes::BytesMut::from(leftover.as_ref());
-            let mut buf = vec![0u8; 64 * 1024];
-            let result: std::io::Result<()> = async {
+        let result: std::io::Result<()> = async {
+            if no_body {
+                return Ok(());
+            }
+            if framing == ResponseFraming::Chunked {
+                let mut decoder = crate::dechunker::ChunkDecoder::default();
+                let mut acc = bytes::BytesMut::from(leftover.as_ref());
+                let mut buf = vec![0u8; 64 * 1024];
                 loop {
                     while let Some(payload) = decoder.decode(&mut acc)? {
                         resp_bytes += payload.len() as u64;
@@ -265,10 +272,10 @@ pub async fn handle_http_proxy(
                     if decoder.is_done() {
                         return Ok(());
                     }
-                    let n = sreader
-                        .read(&mut buf)
-                        .await
-                        .map_err(std::io::Error::other)?;
+                    let n = tokio::select! {
+                        _ = tx.closed() => return Ok(()),
+                        result = sreader.read(&mut buf) => result.map_err(std::io::Error::other)?,
+                    };
                     if n == 0 {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
@@ -278,33 +285,49 @@ pub async fn handle_http_proxy(
                     acc.extend_from_slice(&buf[..n]);
                 }
             }
-            .await;
-            if let Err(error) = result {
-                tracing::warn!(%error, "chunked response failed");
-                let _ = tx.send(Err(error)).await;
-            }
-        } else {
-            if !leftover.is_empty() {
-                resp_bytes += leftover.len() as u64;
-                let _ = tx.send(Ok(leftover)).await;
-            }
+            let mut remaining = match framing {
+                ResponseFraming::Length(length) => Some(length),
+                _ => None,
+            };
+            let mut pending = leftover;
             let mut buf = vec![0u8; 64 * 1024];
             loop {
-                match sreader.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        resp_bytes += n as u64;
-                        if tx
-                            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                            .await
-                            .is_err()
-                        {
-                            break; // public client hung up
-                        }
-                    }
-                    Err(_) => break,
+                if remaining == Some(0) {
+                    return Ok(());
                 }
+                if pending.is_empty() {
+                    let n = tokio::select! {
+                        _ = tx.closed() => return Ok(()),
+                        result = sreader.read(&mut buf) => result.map_err(std::io::Error::other)?,
+                    };
+                    if n == 0 {
+                        return if remaining.is_some() {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "upstream response shorter than content-length",
+                            ))
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    pending = Bytes::copy_from_slice(&buf[..n]);
+                }
+                if let Some(left) = remaining.as_mut() {
+                    let count = (*left).min(pending.len() as u64) as usize;
+                    pending.truncate(count);
+                    *left -= count as u64;
+                }
+                resp_bytes += pending.len() as u64;
+                tx.send(Ok(pending)).await.map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "public client closed")
+                })?;
+                pending = Bytes::new();
             }
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "upstream response body failed");
+            let _ = tx.send(Err(error)).await;
         }
         // Release the client's bridge.
         let _ = swriter.shutdown().await;
@@ -329,6 +352,11 @@ pub async fn handle_http_proxy(
     });
 
     let mut builder = Response::builder().status(status);
+    if let ResponseFraming::Length(length) = framing
+        && status != StatusCode::NO_CONTENT
+    {
+        builder = builder.header(axum::http::header::CONTENT_LENGTH, length);
+    }
     if status.is_server_error() {
         builder = builder.extension(star_telemetry::ProxyErrorKind("tunnel_upstream_error"));
     }
@@ -382,10 +410,17 @@ fn find_header_terminator(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseFraming {
+    Chunked,
+    Length(u64),
+    UntilClose,
+}
+
 /// Parse a complete HTTP/1 response head with the existing HTTP parser. Keep
 /// opaque header values and repeated fields, but remove connection-level and
 /// framing headers because Axum frames the decoded body for the public client.
-fn parse_response_head(head: &[u8]) -> Option<(StatusCode, HeaderMap, bool)> {
+fn parse_response_head(head: &[u8]) -> Option<(StatusCode, HeaderMap, ResponseFraming)> {
     let mut slots = [httparse::EMPTY_HEADER; 128];
     let mut response = httparse::Response::new(&mut slots);
     if response.parse(head).ok()? != httparse::Status::Complete(head.len()) {
@@ -447,7 +482,14 @@ fn parse_response_head(head: &[u8]) -> Option<(StatusCode, HeaderMap, bool)> {
     ] {
         headers.remove(name);
     }
-    Some((status, headers, is_chunked))
+    let framing = if is_chunked {
+        ResponseFraming::Chunked
+    } else if let Some(length) = content_length {
+        ResponseFraming::Length(length)
+    } else {
+        ResponseFraming::UntilClose
+    };
+    Some((status, headers, framing))
 }
 
 /// Serve a bound public TCP port for one tunnel. Peer tasks share its lifetime.
@@ -699,10 +741,10 @@ mod tests {
         // and locate the body start so the rest can stream verbatim.
         let raw = b"HTTP/1.1 207 Multi-Status\r\ncontent-type: application/xml\r\ncontent-length: 5\r\nconnection: close\r\nx-foo: bar\r\n\r\nHELLO-BODY";
         let pos = find_header_terminator(raw).expect("terminator present");
-        let (status, headers, is_chunked) = parse_response_head(&raw[..pos + 4]).unwrap();
+        let (status, headers, framing) = parse_response_head(&raw[..pos + 4]).unwrap();
 
         assert_eq!(status, StatusCode::from_u16(207).unwrap());
-        assert!(!is_chunked, "content-length response is not chunked");
+        assert_eq!(framing, ResponseFraming::Length(5));
         let has = |k: &str| {
             headers
                 .iter()
@@ -723,9 +765,9 @@ mod tests {
         let raw =
             b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n";
         let pos = find_header_terminator(raw).expect("terminator present");
-        let (status, headers, is_chunked) = parse_response_head(&raw[..pos + 4]).unwrap();
+        let (status, headers, framing) = parse_response_head(&raw[..pos + 4]).unwrap();
         assert_eq!(status, StatusCode::OK);
-        assert!(is_chunked, "transfer-encoding: chunked must set is_chunked");
+        assert_eq!(framing, ResponseFraming::Chunked);
         assert!(
             !headers
                 .iter()
