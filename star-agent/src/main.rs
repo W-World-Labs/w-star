@@ -693,7 +693,42 @@ async fn handle_transport_connection_inner<T: star_tunnel::Transport>(
     traceparent: Option<&str>,
 ) -> &'static str {
     let mux = Arc::new(Multiplexer::server(transport));
+    let (session_done, session_status) = tokio::sync::oneshot::channel::<()>();
+    let cleanup_mux = mux.clone();
+    let cleanup = tokio::spawn(async move {
+        // Also runs when the handler is cancelled before normal cleanup.
+        let _ = session_status.await;
+        cleanup_mux.shutdown().await;
+    });
+    let outcome = handle_tunnel_session(mux, state, traceparent).await;
+    let _ = session_done.send(());
+    let _ = cleanup.await;
+    outcome
+}
 
+/// Give a rejecting peer a bounded chance to read the reason and disconnect.
+/// Multiplexer sends enqueue frames; immediate shutdown could discard the error.
+async fn reject_tunnel(mux: &Multiplexer, code: u16, message: &str) {
+    let rejection = async {
+        if mux
+            .send_control(ControlMessage::Error {
+                code,
+                message: message.to_string(),
+            })
+            .await
+            .is_ok()
+        {
+            while mux.recv_control().await.is_ok() {}
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), rejection).await;
+}
+
+async fn handle_tunnel_session(
+    mux: Arc<Multiplexer>,
+    state: Arc<AppState>,
+    traceparent: Option<&str>,
+) -> &'static str {
     let register_msg =
         match tokio::time::timeout(std::time::Duration::from_secs(10), mux.recv_control()).await {
             Ok(Ok(msg)) => msg,
@@ -746,12 +781,7 @@ async fn handle_transport_connection_inner<T: star_tunnel::Transport>(
             }
             Ok(Err(authority::AuthorityError::Denied(_))) => {
                 authority_operation.finish("rejected", serde_json::json!({"outcome": "denied"}));
-                let _ = mux
-                    .send_control(ControlMessage::Error {
-                        code: 4003,
-                        message: "tunnel token rejected".to_string(),
-                    })
-                    .await;
+                reject_tunnel(&mux, 4003, "tunnel token rejected").await;
                 return "rejected";
             }
             Ok(Err(authority::AuthorityError::Unavailable(_))) => {
@@ -759,12 +789,7 @@ async fn handle_transport_connection_inner<T: star_tunnel::Transport>(
                     "error",
                     serde_json::json!({"error_class": "authority_unavailable"}),
                 );
-                let _ = mux
-                    .send_control(ControlMessage::Error {
-                        code: 4004,
-                        message: "tunnel authority unavailable".to_string(),
-                    })
-                    .await;
+                reject_tunnel(&mux, 4004, "tunnel authority unavailable").await;
                 return "error";
             }
             Err(_) => {
@@ -772,12 +797,7 @@ async fn handle_transport_connection_inner<T: star_tunnel::Transport>(
                     "timeout",
                     serde_json::json!({"error_class": "authority_timeout"}),
                 );
-                let _ = mux
-                    .send_control(ControlMessage::Error {
-                        code: 4004,
-                        message: "tunnel authority unavailable".to_string(),
-                    })
-                    .await;
+                reject_tunnel(&mux, 4004, "tunnel authority unavailable").await;
                 return "timeout";
             }
         }
@@ -841,12 +861,7 @@ async fn handle_transport_connection_inner<T: star_tunnel::Transport>(
         ) {
             Ok(sub) => sub,
             Err(_) => {
-                let _ = mux
-                    .send_control(ControlMessage::Error {
-                        code: 4003,
-                        message: "tunnel token rejected".to_string(),
-                    })
-                    .await;
+                reject_tunnel(&mux, 4003, "tunnel token rejected").await;
                 return "rejected";
             }
         };
@@ -874,12 +889,7 @@ async fn handle_transport_connection_inner<T: star_tunnel::Transport>(
     ) {
         Ok(info) => info,
         Err(_) => {
-            let _ = mux
-                .send_control(ControlMessage::Error {
-                    code: 5001,
-                    message: "tunnel registration failed".to_string(),
-                })
-                .await;
+            reject_tunnel(&mux, 5001, "tunnel registration failed").await;
             return "error";
         }
     };
