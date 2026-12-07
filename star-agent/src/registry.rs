@@ -236,7 +236,8 @@ impl AgentRegistry {
         self.routes.write().unwrap().remove(tunnel_id);
     }
 
-    pub fn expire_stale(&self, timeout_secs: u64) -> Vec<String> {
+    /// Remove stale routes and return their connections for shutdown outside the lock.
+    pub fn expire_stale(&self, timeout_secs: u64) -> Vec<Arc<Multiplexer>> {
         let now = Instant::now();
         let threshold = std::time::Duration::from_secs(timeout_secs);
         let mut routes = self.routes.write().unwrap();
@@ -246,10 +247,10 @@ impl AgentRegistry {
             .filter(|entry| now.duration_since(entry.info.last_heartbeat) > threshold)
             .map(|entry| entry.info.tunnel_id.clone())
             .collect();
-        for id in &expired {
-            routes.remove(id);
-        }
         expired
+            .iter()
+            .filter_map(|id| routes.remove(id).map(|entry| entry.mux))
+            .collect()
     }
 
     pub fn list_tunnels(&self) -> Vec<TunnelInfo> {

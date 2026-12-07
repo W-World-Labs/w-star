@@ -19,6 +19,9 @@ pub async fn run_expiry_loop(
             tracing::info!("Expired {} stale tunnel(s)", expired.len());
         }
         operation.finish("ok", serde_json::json!({"expired_count": expired.len()}));
+        for mux in expired {
+            mux.shutdown().await;
+        }
     }
 }
 
