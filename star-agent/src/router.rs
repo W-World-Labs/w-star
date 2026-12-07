@@ -41,6 +41,34 @@ async fn write_tunnel_chunked(
     Ok(())
 }
 
+/// Own the logical stream through response production and cancellation.
+struct HttpStreamCleanup {
+    mux: Arc<Multiplexer>,
+    stream_id: u32,
+    armed: bool,
+}
+
+impl HttpStreamCleanup {
+    async fn close(mut self) {
+        let _ = self.mux.reset_stream(self.stream_id).await;
+        self.armed = false;
+    }
+}
+
+impl Drop for HttpStreamCleanup {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let mux = self.mux.clone();
+            let stream_id = self.stream_id;
+            runtime.spawn(async move {
+                let _ = mux.reset_stream(stream_id).await;
+            });
+        }
+    }
+}
+
 /// HTTP reverse proxy: routes inbound requests through the tunnel to the client's local port.
 pub async fn handle_http_proxy(
     State(state): State<Arc<AppState>>,
@@ -108,6 +136,11 @@ pub async fn handle_http_proxy(
 
     // Split the tunnel stream: write the request via `swriter`, read the
     // response via `sreader`. Both move into the streaming-body task at the end.
+    let stream_cleanup = HttpStreamCleanup {
+        mux: mux.clone(),
+        stream_id: stream.stream_id(),
+        armed: true,
+    };
     let (mut sreader, swriter) = stream.split();
 
     // ── Stream the request through the tunnel (no whole-body buffering) ───
@@ -127,7 +160,7 @@ pub async fn handle_http_proxy(
         // frames straight through — uploads of any size, no agent buffering.
         head.extend_from_slice(format!("content-length: {len}\r\n\r\n").as_bytes());
         if write_tunnel_chunked(&swriter, &head).await.is_err() {
-            let _ = swriter.shutdown().await;
+            stream_cleanup.close().await;
             return (StatusCode::BAD_GATEWAY, "failed to write to tunnel").into_response();
         }
         let mut truncated = false;
@@ -141,7 +174,7 @@ pub async fn handle_http_proxy(
             };
             req_bytes += chunk.len() as u64;
             if write_tunnel_chunked(&swriter, &chunk).await.is_err() {
-                let _ = swriter.shutdown().await;
+                stream_cleanup.close().await;
                 return (StatusCode::BAD_GATEWAY, "tunnel write failed mid-body").into_response();
             }
         }
@@ -150,7 +183,7 @@ pub async fn handle_http_proxy(
         // Send a Close frame (releases the client bridge) and fail fast instead
         // of reading a response that will never come.
         if truncated || req_bytes < len {
-            let _ = swriter.shutdown().await;
+            stream_cleanup.close().await;
             return (StatusCode::BAD_GATEWAY, "request body truncated").into_response();
         }
     } else {
@@ -161,12 +194,12 @@ pub async fn handle_http_proxy(
             let chunk = match chunk {
                 Ok(c) => c,
                 Err(_) => {
-                    let _ = swriter.shutdown().await;
+                    stream_cleanup.close().await;
                     return (StatusCode::BAD_GATEWAY, "request body truncated").into_response();
                 }
             };
             if buf.len() + chunk.len() > 256 * 1024 * 1024 {
-                let _ = swriter.shutdown().await;
+                stream_cleanup.close().await;
                 return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
             }
             buf.extend_from_slice(&chunk);
@@ -176,7 +209,7 @@ pub async fn handle_http_proxy(
         if write_tunnel_chunked(&swriter, &head).await.is_err()
             || write_tunnel_chunked(&swriter, &buf).await.is_err()
         {
-            let _ = swriter.shutdown().await;
+            stream_cleanup.close().await;
             return (StatusCode::BAD_GATEWAY, "failed to write to tunnel").into_response();
         }
     }
@@ -221,7 +254,7 @@ pub async fn handle_http_proxy(
         }
     };
     let Some((status, resp_headers, framing, leftover)) = parsed else {
-        let _ = swriter.shutdown().await;
+        stream_cleanup.close().await;
         return (
             StatusCode::BAD_GATEWAY,
             "invalid or incomplete upstream response head",
@@ -328,7 +361,7 @@ pub async fn handle_http_proxy(
             let _ = tx.send(Err(error)).await;
         }
         // Release the client's bridge.
-        let _ = swriter.shutdown().await;
+        stream_cleanup.close().await;
         if let Some(logger) = audit {
             logger.try_send(AuditRecord {
                 ts: std::time::SystemTime::now()

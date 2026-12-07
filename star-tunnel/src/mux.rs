@@ -702,6 +702,31 @@ impl Multiplexer {
         })
     }
 
+    /// Abort a logical stream in both directions and immediately release its slot.
+    /// Unlike stream shutdown (a write-side FIN), reset also cancels pending I/O.
+    pub async fn reset_stream(&self, stream_id: u32) -> Result<(), TunnelError> {
+        let (entry, retired) = {
+            let mut state = self.state.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(TunnelError::ConnectionClosed);
+            }
+            if !state.streams.contains_key(&stream_id) && !state.is_retired(stream_id) {
+                return Err(TunnelError::StreamNotFound(stream_id));
+            }
+            let entry = state.streams.remove(&stream_id);
+            (entry, state.retire(stream_id))
+        };
+        if let Some(entry) = entry {
+            let _ = entry.reset.send(true);
+            entry.dgram_q.close();
+        }
+        let result = retired.and_then(|()| self.outbound.reset_stream(stream_id));
+        if result.is_err() {
+            self.request_shutdown();
+        }
+        result
+    }
+
     /// Accept a remotely-initiated stream.
     pub async fn accept_stream(&self) -> Result<MuxStream, TunnelError> {
         self.accept_rx
