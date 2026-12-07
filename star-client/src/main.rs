@@ -1160,8 +1160,8 @@ async fn main() -> anyhow::Result<()> {
                 eprintln!("Default region saved.");
             }
             ConfigAction::Show => {
-                let cfg = config::StarConfig::load();
-                println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
+                let cfg = config::StarConfig::try_load()?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
             }
         },
 

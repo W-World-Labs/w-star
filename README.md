@@ -22,6 +22,8 @@ For a deployment predating the built-in self-update command, run the identical b
 
 New credential and configuration writes use a private temporary file in the destination directory, flush its contents, then atomically replace the previous file. Files are created with mode 0600 on Unix. Configuration updates stop with an error if the existing JSON cannot be read or parsed, preserving the file for repair.
 
+`star config show` exits with status 1 when an existing configuration cannot be read or parsed. A missing configuration still displays an empty object successfully.
+
 `star login` keeps existing credentials until a nonempty approved token is ready to save. The device-code deadline covers both polling waits and requests in flight, and Ctrl+C cancels authorization. The CLI displays the provider's complete verification link when supplied and honors its polling backoff.
 
 ## Remote UDP hosts
