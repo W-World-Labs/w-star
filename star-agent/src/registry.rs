@@ -108,7 +108,7 @@ impl AgentRegistry {
         wid_sub: Option<String>,
         control_tunnel_id: Option<i64>,
     ) -> Result<TunnelInfo, RegistryError> {
-        let tunnel_id = uuid::Uuid::new_v4().to_string()[..8].to_string();
+        let tunnel_id = uuid::Uuid::new_v4().to_string();
 
         let mut routes = self.routes.write().unwrap();
         let (public_url, subdomain, assigned_port) = match protocol {
