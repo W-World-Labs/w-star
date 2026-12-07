@@ -1193,11 +1193,14 @@ impl Db {
         hw_encoder: Option<&str>,
         machine_token_hash: &str,
         created_at: i64,
-    ) -> Result<Machine, sqlx::Error> {
-        sqlx::query(
+        max_machines: i64,
+    ) -> Result<Option<Machine>, sqlx::Error> {
+        sqlx::query_as::<_, Machine>(
             r#"INSERT INTO machines
                (id, owner_user_id, name, os, arch, hostname, hw_encoder, machine_token_hash, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"#,
+               SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+               WHERE (SELECT COUNT(*) FROM machines WHERE owner_user_id = ?2) < ?10
+               RETURNING *"#,
         )
         .bind(id)
         .bind(owner_user_id)
@@ -1208,13 +1211,9 @@ impl Db {
         .bind(hw_encoder)
         .bind(machine_token_hash)
         .bind(created_at)
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query_as::<_, Machine>("SELECT * FROM machines WHERE id = ?1")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
+        .bind(max_machines)
+        .fetch_optional(&self.pool)
+        .await
     }
 
     pub async fn list_machines_by_owner(
@@ -1227,14 +1226,6 @@ impl Db {
         .bind(owner_user_id)
         .fetch_all(&self.pool)
         .await
-    }
-
-    pub async fn count_machines_by_owner(&self, owner_user_id: i64) -> Result<usize, sqlx::Error> {
-        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM machines WHERE owner_user_id = ?1")
-            .bind(owner_user_id)
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(n as usize)
     }
 
     pub async fn find_machine_by_owner(

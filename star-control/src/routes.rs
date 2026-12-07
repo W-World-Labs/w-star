@@ -22,57 +22,12 @@ pub fn control_router(state: WebState) -> Router {
         .max_screenshot_bytes
         .saturating_mul(2)
         .saturating_add(64 * 1024);
-    // User-token endpoints (/v1/tunnels, /v1/agents) authenticate inside the
-    // handler via `auth::resolve_user` (session cookie OR W-ID bearer), so they
-    // live on the same router as the public/agent endpoints.
-    let public = Router::new()
-        .route("/v1/health", get(control_health))
-        .route("/v1/internal/ondemand", get(ondemand_ask))
-        .route("/v1/auth/login", get(auth::login))
-        .route("/v1/auth/callback", get(auth::callback))
-        .route("/v1/auth/me", get(auth::me))
-        .route("/v1/auth/logout", post(auth::logout))
-        .route("/start.sh", get(serve_start_sh))
-        // Dual discovery: fleet convention `/api/openapi.json` plus legacy `/v1/…`.
-        .route("/openapi.json", get(crate::openapi::handler))
-        .route("/api/openapi.json", get(crate::openapi::handler))
-        .route("/v1/openapi.json", get(crate::openapi::handler))
-        .route(
-            "/v1/tunnels",
-            get(web_tunnels::list).post(web_tunnels::create),
-        )
-        .route(
-            "/v1/tunnel-setups",
-            post(web_tunnels::create_setup).layer(axum::middleware::map_response(
-                private_tunnel_setup_response_headers,
-            )),
-        )
+    let private = Router::new()
+        .route("/v1/tunnel-setups", post(web_tunnels::create_setup))
         .route(
             "/v1/tunnel-setups/consume",
-            post(web_tunnels::consume_setup).layer(axum::middleware::map_response(
-                private_tunnel_setup_response_headers,
-            )),
+            post(web_tunnels::consume_setup),
         )
-        .route("/v1/tunnels/temp", post(web_tunnels::create_temp))
-        .route("/v1/tunnels/claim", post(web_tunnels::claim))
-        .route(
-            "/v1/reports",
-            post(moderation::create_report).layer(DefaultBodyLimit::max(report_body_limit)),
-        )
-        .route("/v1/admin/moderation", get(moderation::admin_overview))
-        .route(
-            "/v1/admin/moderation/tunnels/{id}/screenshot",
-            post(moderation::admin_capture),
-        )
-        .route(
-            "/v1/admin/moderation/tunnels/{id}/{action}",
-            post(moderation::admin_action),
-        )
-        .route(
-            "/v1/admin/moderation/screenshots/{id}",
-            get(moderation::admin_screenshot),
-        )
-        .route("/v1/connect", post(web_connect::connect))
         .route(
             "/v1/machines",
             get(web_machines::list).post(web_machines::create),
@@ -95,6 +50,47 @@ pub fn control_router(state: WebState) -> Router {
             "/v1/p2p/sessions/{id}/answer",
             post(crate::p2p::answer_session),
         )
+        .layer(axum::middleware::map_response(private_response_headers));
+
+    // User-token endpoints (/v1/tunnels, /v1/agents) authenticate inside the
+    // handler via `auth::resolve_user` (session cookie OR W-ID bearer), so they
+    // live on the same router as the public/agent endpoints.
+    let public = Router::new()
+        .route("/v1/health", get(control_health))
+        .route("/v1/internal/ondemand", get(ondemand_ask))
+        .route("/v1/auth/login", get(auth::login))
+        .route("/v1/auth/callback", get(auth::callback))
+        .route("/v1/auth/me", get(auth::me))
+        .route("/v1/auth/logout", post(auth::logout))
+        .route("/start.sh", get(serve_start_sh))
+        // Dual discovery: fleet convention `/api/openapi.json` plus legacy `/v1/…`.
+        .route("/openapi.json", get(crate::openapi::handler))
+        .route("/api/openapi.json", get(crate::openapi::handler))
+        .route("/v1/openapi.json", get(crate::openapi::handler))
+        .route(
+            "/v1/tunnels",
+            get(web_tunnels::list).post(web_tunnels::create),
+        )
+        .route("/v1/tunnels/temp", post(web_tunnels::create_temp))
+        .route("/v1/tunnels/claim", post(web_tunnels::claim))
+        .route(
+            "/v1/reports",
+            post(moderation::create_report).layer(DefaultBodyLimit::max(report_body_limit)),
+        )
+        .route("/v1/admin/moderation", get(moderation::admin_overview))
+        .route(
+            "/v1/admin/moderation/tunnels/{id}/screenshot",
+            post(moderation::admin_capture),
+        )
+        .route(
+            "/v1/admin/moderation/tunnels/{id}/{action}",
+            post(moderation::admin_action),
+        )
+        .route(
+            "/v1/admin/moderation/screenshots/{id}",
+            get(moderation::admin_screenshot),
+        )
+        .route("/v1/connect", post(web_connect::connect))
         .route("/v1/audit", get(web_audit::list))
         .route("/v1/agents", get(crate::agents::handle_list_agents))
         .route("/v1/agents/enroll", post(crate::agents::handle_enroll))
@@ -116,10 +112,10 @@ pub fn control_router(state: WebState) -> Router {
             post(crate::agents::handle_verify),
         );
 
-    public.with_state(state)
+    public.merge(private).with_state(state)
 }
 
-async fn private_tunnel_setup_response_headers(
+async fn private_response_headers(
     mut response: axum::response::Response,
 ) -> axum::response::Response {
     let headers = response.headers_mut();

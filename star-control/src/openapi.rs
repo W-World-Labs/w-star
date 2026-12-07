@@ -17,7 +17,264 @@ pub async fn handler() -> impl IntoResponse {
         "servers": [
             { "url": "https://http.vg", "description": "Star control plane" }
         ],
+        "components": {
+            "securitySchemes": {
+                "wIdBearer": {"type": "http", "scheme": "bearer", "description": "W-ID user access token"},
+                "starSession": {"type": "apiKey", "in": "cookie", "name": "star_session"},
+                "machineBearer": {"type": "http", "scheme": "bearer", "description": "Per-machine token returned once during machine creation"},
+                "p2pToken": {"type": "apiKey", "in": "header", "name": "X-P2P-Token"}
+            },
+            "schemas": {
+                "PeerCandidate": {
+                    "type": "object",
+                    "required": ["addr", "kind"],
+                    "properties": {
+                        "addr": {
+                            "type": "string",
+                            "description": "IP socket address such as 192.0.2.1:50000 or [2001:db8::1]:50000; nonzero port; no unspecified or multicast address."
+                        },
+                        "kind": {"type": "string", "enum": ["host", "srflx", "relay"]},
+                        "priority": {"type": "integer", "minimum": 0, "maximum": u32::MAX, "default": 0}
+                    }
+                }
+            }
+        },
         "paths": {
+            "/v1/machines": {
+                "get": {
+                    "summary": "List the current user's machines",
+                    "description": "Owner-scoped. Responses use Cache-Control: no-store and Referrer-Policy: no-referrer.",
+                    "security": [{"wIdBearer": []}, {"starSession": []}],
+                    "responses": {
+                        "200": {
+                            "description": "{machines,total}; each machine includes id, name, status (online/offline), os, arch, hostname, hw_encoder, agent_id, last_seen, last_rtt_p99_ms, created_at. Online means a heartbeat within 45 seconds."
+                        },
+                        "401": {"description": "Missing or invalid user credentials"},
+                        "503": {"description": "W-ID identity service unavailable"}
+                    }
+                },
+                "post": {
+                    "summary": "Bind a machine and issue its host token",
+                    "description": "Atomically enforces at most 32 machines per user. The machine_token is returned once and stored only as SHA-256. Response must not be cached.",
+                    "security": [{"wIdBearer": []}, {"starSession": []}],
+                    "responses": {
+                        "201": {"description": "{machine,machine_token}"},
+                        "400": {"description": "Invalid name"},
+                        "429": {"description": "Machine quota exceeded {error,limit,current}"},
+                        "401": {"description": "Missing or invalid user credentials"},
+                        "503": {"description": "W-ID identity service unavailable"}
+                    },
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": 64,
+                                            "description": "Trimmed name; length counts Unicode characters."
+                                        },
+                                        "os": {"type": "string"},
+                                        "arch": {"type": "string"},
+                                        "hostname": {"type": "string"},
+                                        "hw_encoder": {"type": "string"}
+                                    },
+                                    "required": ["name"]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/v1/machines/{id}": {
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                "patch": {
+                    "summary": "Rename an owned machine",
+                    "description": "Another owner's machine returns 404.",
+                    "security": [{"wIdBearer": []}, {"starSession": []}],
+                    "responses": {
+                        "200": {"description": "{machine}"},
+                        "400": {"description": "Invalid name"},
+                        "404": {"description": "Machine not found"},
+                        "401": {"description": "Missing or invalid user credentials"},
+                        "503": {"description": "W-ID identity service unavailable"}
+                    },
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": 64,
+                                            "description": "Trimmed name; length counts Unicode characters."
+                                        }
+                                    },
+                                    "required": ["name"]
+                                }
+                            }
+                        }
+                    }
+                },
+                "delete": {
+                    "summary": "Revoke and delete an owned machine",
+                    "description": "Revokes its host token and clears a pending invitation. A running host observes revocation on its next heartbeat.",
+                    "security": [{"wIdBearer": []}, {"starSession": []}],
+                    "responses": {
+                        "200": {"description": "{ok:true,deleted:id}"},
+                        "404": {"description": "Machine not found"},
+                        "401": {"description": "Missing or invalid user credentials"},
+                        "503": {"description": "W-ID identity service unavailable"}
+                    }
+                }
+            },
+            "/v1/machines/{id}/connect": {
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                "post": {
+                    "summary": "Create a machine rendezvous and queue its invitation",
+                    "description": "Creates a 60-second signaling session. The host supplies initiator candidates; the viewer supplies responder candidates here or through /answer. A newer invitation replaces this machine's pending invitation. This endpoint does not itself establish a transport or start a desktop.",
+                    "security": [{"wIdBearer": []}, {"starSession": []}],
+                    "responses": {
+                        "200": {
+                            "description": "{session_id,session_token,expires_in_secs:60,machine,stun_servers,relay}; relay may be null."
+                        },
+                        "400": {"description": "Invalid candidates"},
+                        "404": {"description": "Machine not found"},
+                        "429": {"description": "Signaling capacity reached"},
+                        "401": {"description": "Missing or invalid user credentials"},
+                        "503": {"description": "W-ID identity service unavailable"}
+                    },
+                    "requestBody": {
+                        "required": false,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "candidates": {"type": "array", "maxItems": 16, "items": {"$ref": "#/components/schemas/PeerCandidate"}},
+                                        "region": {"type": "string"}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/v1/machines/heartbeat": {
+                "post": {
+                    "summary": "Report host liveness and receive a pending invitation",
+                    "description": "Requires the per-machine bearer, not the owner's W-ID token. Optional fields update machine metadata. A successful heartbeat consumes at most one unexpired pending invitation.",
+                    "security": [{"machineBearer": []}],
+                    "responses": {
+                        "200": {
+                            "description": "{ok:true,machine_id,machine_name,pending_connect}; pending_connect is null or {session_id,session_token,stun_servers,relay_ws_url,relay_quic_url,relay_kcp_url}."
+                        },
+                        "400": {"description": "Invalid candidates or RTT"},
+                        "401": {"description": "Missing, invalid or revoked machine token"},
+                        "500": {"description": "Database error; invitation is not consumed"}
+                    },
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "os": {"type": "string"},
+                                        "arch": {"type": "string"},
+                                        "hostname": {"type": "string"},
+                                        "hw_encoder": {"type": "string"},
+                                        "agent_id": {"type": "string"},
+                                        "rtt_p99_ms": {"type": "number", "minimum": 0},
+                                        "candidates": {"type": "array", "maxItems": 16, "items": {"$ref": "#/components/schemas/PeerCandidate"}}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/v1/p2p/sessions": {
+                "post": {
+                    "summary": "Create a P2P rendezvous",
+                    "description": "Owner authentication is required to create a session. Sessions expire after 60 seconds and are capped at 4096. No automatic relay fallback is performed by this signaling endpoint.",
+                    "security": [{"wIdBearer": []}, {"starSession": []}],
+                    "responses": {
+                        "201": {"description": "{session_id,session_token,expires_in_secs:60,stun_servers,relay}; relay may be null."},
+                        "400": {"description": "Invalid candidates"},
+                        "429": {"description": "Signaling capacity reached"},
+                        "401": {"description": "Missing or invalid user credentials"},
+                        "503": {"description": "W-ID identity service unavailable"}
+                    },
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "candidates": {"type": "array", "maxItems": 16, "items": {"$ref": "#/components/schemas/PeerCandidate"}},
+                                        "region": {"type": "string"}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/v1/p2p/sessions/{id}": {
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                "get": {
+                    "summary": "Poll P2P candidates",
+                    "description": "Authenticates with X-P2P-Token, not W-ID. Only the requested session is checked for expiration.",
+                    "security": [{"p2pToken": []}],
+                    "responses": {
+                        "200": {
+                            "description": "{session_id,answered,initiator_candidates,responder_candidates}; responder_candidates may be null."
+                        },
+                        "401": {"description": "Missing X-P2P-Token"},
+                        "403": {"description": "Invalid session token"},
+                        "404": {"description": "Session not found or expired"}
+                    }
+                }
+            },
+            "/v1/p2p/sessions/{id}/answer": {
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                "post": {
+                    "summary": "Submit one peer's candidates",
+                    "description": "The JSON session_token authenticates this operation. initiator=true fills the host's offer; false (default) fills the viewer's answer. Repeating identical candidates is idempotent; replacing an already nonempty set returns 409.",
+                    "security": [],
+                    "responses": {
+                        "200": {"description": "{session_id,initiator_candidates,responder_candidates}"},
+                        "400": {"description": "Invalid candidates"},
+                        "403": {"description": "Invalid session token"},
+                        "404": {"description": "Session not found or expired"},
+                        "409": {"description": "Peer candidates already registered"}
+                    },
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "session_token": {"type": "string"},
+                                        "initiator": {"type": "boolean", "default": false},
+                                        "candidates": {"type": "array", "maxItems": 16, "items": {"$ref": "#/components/schemas/PeerCandidate"}}
+                                    },
+                                    "required": ["session_token"]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
             "/v1/health": {
                 "get": {
                     "summary": "Control-plane health",

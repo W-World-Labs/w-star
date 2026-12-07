@@ -4,6 +4,8 @@ W-Star is a self-hosted HTTP, TCP and UDP tunnel service. The control plane hand
 
 The hosted control plane is https://http.vg. With a local HTTP service running on port 3000, run `star http 3000 --temp` to open a temporary tunnel, or sign in with `star login` and run `star http 3000`. Self-hosted deployments can override the endpoint with `--control`.
 
+The control plane serves its current API contract at `/openapi.json` (also `/api/openapi.json` and `/v1/openapi.json`). The repository's [OpenAPI snapshot](openapi.json) is exported from that endpoint and includes machine registration, host heartbeats and P2P signaling.
+
 ## Build
 
 Build the dashboard with `npm ci && npm run build` in `star-control/web`, then run `cargo build --workspace --release --locked` from the repository root. The nine shared libraries in `vendor/` are pinned to the versions in Cargo.lock. Their license texts and notices are included alongside the source.

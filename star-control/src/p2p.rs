@@ -68,21 +68,14 @@ impl P2pSignalingHub {
         Self::default()
     }
 
-    pub fn expire_stale(&self) {
-        let now = Instant::now();
-        self.sessions
-            .lock()
-            .unwrap()
-            .retain(|_, s| now.duration_since(s.created_at) < P2P_SESSION_TTL);
-    }
-
     pub(crate) fn create_session(
         &self,
         candidates: Vec<PeerCandidate>,
         responder_candidates: Option<Vec<PeerCandidate>>,
     ) -> Result<(String, String), ()> {
-        self.expire_stale();
         let mut sessions = self.sessions.lock().unwrap();
+        let now = Instant::now();
+        sessions.retain(|_, session| now.duration_since(session.created_at) < P2P_SESSION_TTL);
         if sessions.len() >= MAX_P2P_SESSIONS {
             return Err(());
         }
@@ -210,10 +203,12 @@ pub async fn answer_session(
             .into_response();
     }
 
-    st.cp.p2p.expire_stale();
     let presented_hash = crate::agents::sha256_hex(&body.session_token);
     let mut sessions = st.cp.p2p.sessions.lock().unwrap();
-    let Some(entry) = sessions.get_mut(&session_id) else {
+    let Some(entry) = sessions
+        .get_mut(&session_id)
+        .filter(|entry| entry.created_at.elapsed() < P2P_SESSION_TTL)
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "session not found or expired"})),
@@ -273,10 +268,12 @@ pub async fn get_session(
             .into_response();
     };
 
-    st.cp.p2p.expire_stale();
     let presented_hash = crate::agents::sha256_hex(token);
     let sessions = st.cp.p2p.sessions.lock().unwrap();
-    let Some(entry) = sessions.get(&session_id) else {
+    let Some(entry) = sessions
+        .get(&session_id)
+        .filter(|entry| entry.created_at.elapsed() < P2P_SESSION_TTL)
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "session not found or expired"})),

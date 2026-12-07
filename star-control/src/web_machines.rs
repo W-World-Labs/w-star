@@ -20,7 +20,7 @@ use crate::agents::PendingMachineConnect;
 use crate::p2p::PeerCandidate;
 use crate::{WebState, auth};
 
-const MAX_MACHINES_PER_USER: usize = 32;
+const MAX_MACHINES_PER_USER: i64 = 32;
 const MACHINE_ONLINE_TTL_SECS: i64 = 45;
 
 #[derive(Debug, Serialize)]
@@ -104,28 +104,12 @@ pub async fn create(
     };
 
     let name = body.name.trim();
-    if name.is_empty() || name.len() > 64 {
+    if name.is_empty() || name.chars().count() > 64 {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "machine name must be 1..=64 characters"})),
         )
             .into_response();
-    }
-
-    match st.db.count_machines_by_owner(uid).await {
-        Ok(n) if n >= MAX_MACHINES_PER_USER => {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({
-                    "error": "machine quota exceeded",
-                    "limit": MAX_MACHINES_PER_USER,
-                    "current": n,
-                })),
-            )
-                .into_response();
-        }
-        Ok(_) => {}
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response(),
     }
 
     let machine_id = format!("mach_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
@@ -145,10 +129,11 @@ pub async fn create(
             body.hw_encoder.as_deref(),
             &token_hash,
             now,
+            MAX_MACHINES_PER_USER,
         )
         .await
     {
-        Ok(machine) => {
+        Ok(Some(machine)) => {
             let view = to_machine_view(machine, now);
             (
                 StatusCode::CREATED,
@@ -159,6 +144,15 @@ pub async fn create(
             )
                 .into_response()
         }
+        Ok(None) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "machine quota exceeded",
+                "limit": MAX_MACHINES_PER_USER,
+                "current": MAX_MACHINES_PER_USER,
+            })),
+        )
+            .into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response(),
     }
 }
@@ -182,7 +176,7 @@ pub async fn rename(
         Err(status) => return status.into_response(),
     };
     let name = body.name.trim();
-    if name.is_empty() || name.len() > 64 {
+    if name.is_empty() || name.chars().count() > 64 {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "machine name must be 1..=64 characters"})),
@@ -392,13 +386,23 @@ pub async fn machine_heartbeat(
         )
             .into_response();
     }
+    if body
+        .rtt_p99_ms
+        .is_some_and(|rtt| !rtt.is_finite() || rtt < 0.0)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "rtt_p99_ms must be finite and nonnegative"})),
+        )
+            .into_response();
+    }
 
     let candidates_json = body
         .candidates
         .as_ref()
         .and_then(|c| serde_json::to_string(c).ok());
     let now = auth::now_secs_pub();
-    if st
+    match st
         .db
         .touch_machine_heartbeat(
             &machine.id,
@@ -412,9 +416,10 @@ pub async fn machine_heartbeat(
             now,
         )
         .await
-        .is_err()
     {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+        Ok(true) => {}
+        Ok(false) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response(),
     }
 
     let pending_connect = st.cp.take_machine_connect(&machine.id);
