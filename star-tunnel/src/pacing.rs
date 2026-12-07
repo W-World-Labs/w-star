@@ -37,7 +37,19 @@ impl Pacer {
     }
 
     pub fn set_target_bps(&mut self, target_bps: u64) {
+        self.refill();
+        if self.target_bps == 0 || target_bps == 0 {
+            self.tokens_bytes = self.max_burst_bytes;
+        }
         self.target_bps = target_bps;
+    }
+
+    fn refill(&mut self) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens_bytes =
+            (self.tokens_bytes + elapsed * self.target_bps as f64 / 8.0).min(self.max_burst_bytes);
     }
 
     /// Compute how long to wait before emitting `packet_bytes` so instantaneous
@@ -46,19 +58,15 @@ impl Pacer {
         if self.target_bps == 0 || packet_bytes == 0 {
             return Duration::ZERO;
         }
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
-        self.last_refill = now;
-
+        self.refill();
         let bytes_per_sec = (self.target_bps as f64) / 8.0;
-        self.tokens_bytes = (self.tokens_bytes + elapsed * bytes_per_sec).min(self.max_burst_bytes);
         self.tokens_bytes -= packet_bytes as f64;
 
         if self.tokens_bytes >= 0.0 {
             Duration::ZERO
         } else {
             let deficit = -self.tokens_bytes;
-            Duration::from_secs_f64((deficit / bytes_per_sec).min(0.25))
+            Duration::try_from_secs_f64(deficit / bytes_per_sec).unwrap_or(Duration::MAX)
         }
     }
 
@@ -89,7 +97,7 @@ impl Pacer {
         } else {
             current
         };
-        self.target_bps = next.clamp(min_bps, max_bps);
+        self.set_target_bps(next.clamp(min_bps.min(max_bps), max_bps));
         self.target_bps
     }
 }

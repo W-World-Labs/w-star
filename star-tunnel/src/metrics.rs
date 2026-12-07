@@ -56,31 +56,42 @@ impl LinkSnapshot {
 #[derive(Debug)]
 struct WindowState {
     samples: VecDeque<f32>,
+    // Recent probe outcomes; None is still in flight and is not counted as loss.
+    probes: VecDeque<Option<bool>>,
     max_samples: usize,
     sample_count: u64,
-    rtt_min_ms: Option<f32>,
     rtt_ewma_ms: Option<f32>,
     last_rtt_ms: Option<f32>,
     jitter_ms: f32,
-    probes_sent: u64,
-    probes_acked: u64,
     consecutive_misses: u32,
 }
 
 impl WindowState {
     fn new(max_samples: usize) -> Self {
+        let max_samples = max_samples.max(1);
         Self {
             samples: VecDeque::with_capacity(max_samples),
-            max_samples: max_samples.max(1),
+            probes: VecDeque::with_capacity(max_samples),
+            max_samples,
             sample_count: 0,
-            rtt_min_ms: None,
             rtt_ewma_ms: None,
             last_rtt_ms: None,
             jitter_ms: 0.0,
-            probes_sent: 0,
-            probes_acked: 0,
             consecutive_misses: 0,
         }
+    }
+
+    fn record_probe(&mut self, outcome: Option<bool>) {
+        if outcome.is_some()
+            && let Some(pending) = self.probes.iter_mut().find(|probe| probe.is_none())
+        {
+            *pending = outcome;
+            return;
+        }
+        if self.probes.len() == self.max_samples {
+            self.probes.pop_front();
+        }
+        self.probes.push_back(outcome);
     }
 }
 
@@ -111,16 +122,18 @@ impl LinkMetrics {
         self.transport
     }
 
-    /// Record a probe/heartbeat transmission.
+    /// Record a probe/heartbeat transmission. Complete each probe with an RTT
+    /// sample or timeout; outstanding probes are excluded from loss estimates.
     pub fn record_probe_sent(&self) {
         if let Ok(mut w) = self.window.lock() {
-            w.probes_sent = w.probes_sent.saturating_add(1);
+            w.record_probe(None);
         }
     }
 
     /// Record a missed probe/heartbeat timeout.
     pub fn record_probe_miss(&self) -> u32 {
         if let Ok(mut w) = self.window.lock() {
+            w.record_probe(Some(false));
             w.consecutive_misses = w.consecutive_misses.saturating_add(1);
             w.consecutive_misses
         } else {
@@ -135,12 +148,11 @@ impl LinkMetrics {
     }
 
     pub fn record_rtt_ms(&self, rtt_ms: f32) {
-        let rtt_ms = rtt_ms.max(0.0);
+        if !rtt_ms.is_finite() || rtt_ms < 0.0 {
+            return;
+        }
         if let Ok(mut w) = self.window.lock() {
-            w.probes_acked = w.probes_acked.saturating_add(1);
-            if w.probes_sent < w.probes_acked {
-                w.probes_sent = w.probes_acked;
-            }
+            w.record_probe(Some(true));
             w.consecutive_misses = 0;
             w.sample_count = w.sample_count.saturating_add(1);
 
@@ -149,10 +161,6 @@ impl LinkMetrics {
             }
             w.samples.push_back(rtt_ms);
 
-            w.rtt_min_ms = Some(match w.rtt_min_ms {
-                Some(cur) => cur.min(rtt_ms),
-                None => rtt_ms,
-            });
             w.rtt_ewma_ms = Some(match w.rtt_ewma_ms {
                 Some(ewma) => ewma * 0.875 + rtt_ms * 0.125,
                 None => rtt_ms,
@@ -204,17 +212,22 @@ impl LinkMetrics {
         let mut sorted: Vec<f32> = w.samples.iter().copied().collect();
         sorted.sort_by(|a, b| a.total_cmp(b));
 
-        let loss_ppm = if w.probes_sent == 0 {
+        let completed = w.probes.iter().flatten().count();
+        let lost = w
+            .probes
+            .iter()
+            .filter(|probe| **probe == Some(false))
+            .count();
+        let loss_ppm = if completed == 0 {
             0
         } else {
-            let lost = w.probes_sent.saturating_sub(w.probes_acked);
-            ((lost.saturating_mul(1_000_000)) / w.probes_sent).min(1_000_000) as u32
+            ((lost as u128 * 1_000_000) / completed as u128) as u32
         };
 
         LinkSnapshot {
             transport: self.transport.to_string(),
             sample_count: w.sample_count,
-            rtt_min_ms: w.rtt_min_ms,
+            rtt_min_ms: sorted.first().copied(),
             rtt_ewma_ms: w.rtt_ewma_ms,
             rtt_p50_ms: percentile(&sorted, 0.50),
             rtt_p95_ms: percentile(&sorted, 0.95),
