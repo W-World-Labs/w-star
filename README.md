@@ -50,6 +50,8 @@ Host heartbeats follow a fixed cadence (`--heartbeat-secs`, 2–30 seconds, defa
 
 `star-remote probe-hw --show-cmd` lists encoders compiled into FFmpeg and prints a capture command. The listing has a 3-second timeout and supports Ctrl+C; GPU usability and screen-capture permission remain unverified. The host's encoder metadata comes from this listing. On macOS the preview selects `Capture screen 0:none` by name; use `--input` to choose a different [AVFoundation input](https://ffmpeg.org/ffmpeg-devices.html#avfoundation). Command arguments are quoted for a POSIX shell on Unix or PowerShell on Windows.
 
+The prototype's H.264 Annex-B splitter accepts mixed three- and four-byte start codes across input chunks. It emits individual NAL units, not complete frames, and marks only IDR slices as keyframes. `push` and `flush` return an error and reset the splitter if a NAL exceeds 8MiB including its start code; bytes before the first start code are discarded. HEVC parsing and grouping NALs into complete access units are not implemented.
+
 ## Synthetic media benchmark
 
 Run `star-remote bench --frames 120 --fps 60 --bitrate-mbps 20 --loss-pct 3` to exercise real loopback QUIC, packet pacing, FEC, frame reassembly and recorded input. Supported bitrate is 1–100 Mbps and simulated video packet loss is 0–15%; frames and FPS must be positive. Loss is deterministic, not a model of burst loss or public-network conditions. The input lane is not subjected to this loss simulation.

@@ -1,11 +1,12 @@
 //! Hardware encoder detection, ultra-low-latency FFmpeg argument builders
-//! (VideoToolbox / NVENC / QSV / AMF / VAAPI), and Annex-B H.264 access-unit splitter.
+//! (VideoToolbox / NVENC / QSV / AMF / VAAPI), and Annex-B H.264 NAL-unit splitter.
 
 use std::time::Duration;
 
 use tokio::process::Command;
 
 use bytes::{Bytes, BytesMut};
+use star_tunnel::media::MAX_VIDEO_FRAME_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HwEncoderKind {
@@ -258,11 +259,14 @@ pub fn build_capture_encode_args(
     args
 }
 
-/// Incremental Annex-B (`00 00 00 01`) H.264 NAL unit splitter that emits complete
-/// NAL slices and flags IDR keyframes (`nal_type == 5`) / SPS (`7`).
+/// Incremental Annex-B H.264 splitter supporting three- and four-byte start codes.
+/// Emits NAL units (not complete video frames) and flags IDR slices (`nal_type == 5`).
+/// A NAL including its start code must fit within `MAX_VIDEO_FRAME_BYTES`.
 #[derive(Debug, Default)]
 pub struct AnnexBNalSplitter {
     buf: BytesMut,
+    start_code_len: usize,
+    scan_from: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,55 +277,80 @@ pub struct NalUnit {
 }
 
 impl AnnexBNalSplitter {
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<NalUnit> {
-        self.buf.extend_from_slice(chunk);
+    /// Discards leading bytes without a start code. An oversized NAL resets the
+    /// splitter and returns an error, discarding any units parsed during that call.
+    pub fn push(&mut self, chunk: &[u8]) -> anyhow::Result<Vec<NalUnit>> {
         let mut out = Vec::new();
-        while let Some(first) = find_start_code(&self.buf, 0) {
-            if let Some(second) = find_start_code(&self.buf, first + 4) {
-                if first > 0 {
+        // Bound temporary allocation even when the caller supplies a large chunk.
+        for chunk in chunk.chunks(64 * 1024) {
+            self.buf.extend_from_slice(chunk);
+            if self.start_code_len == 0 {
+                if let Some((first, prefix_len)) = find_start_code(&self.buf, 0) {
                     let _ = self.buf.split_to(first);
+                    self.start_code_len = prefix_len;
+                    self.scan_from = prefix_len;
+                } else {
+                    // Keep only enough bytes for a start code split across chunks.
+                    let discard = self.buf.len().saturating_sub(3);
+                    let _ = self.buf.split_to(discard);
+                    continue;
                 }
-                let raw = self.buf.split_to(second - first).freeze();
-                let nal_type = raw.get(4).map(|b| b & 0x1f).unwrap_or(0);
-                out.push(NalUnit {
-                    nal_type,
-                    is_keyframe: matches!(nal_type, 5 | 7),
-                    data: raw,
-                });
-            } else {
-                break;
             }
+            while let Some((next, prefix_len)) = find_start_code(&self.buf, self.scan_from) {
+                if let Some(nal) = self.take_nal(next)? {
+                    out.push(nal);
+                }
+                self.start_code_len = prefix_len;
+                self.scan_from = prefix_len;
+            }
+            // Three trailing bytes may belong to the next start code.
+            if self.buf.len() > MAX_VIDEO_FRAME_BYTES + 3 {
+                *self = Self::default();
+                anyhow::bail!("H.264 NAL exceeds {MAX_VIDEO_FRAME_BYTES} bytes");
+            }
+            self.scan_from = self.start_code_len.max(self.buf.len().saturating_sub(3));
         }
-        out
+        Ok(out)
     }
 
-    pub fn flush(&mut self) -> Option<NalUnit> {
-        let first = find_start_code(&self.buf, 0)?;
-        if first > 0 {
-            let _ = self.buf.split_to(first);
+    pub fn flush(&mut self) -> anyhow::Result<Option<NalUnit>> {
+        let nal = if self.start_code_len == 0 {
+            Ok(None)
+        } else {
+            self.take_nal(self.buf.len())
+        };
+        *self = Self::default();
+        nal
+    }
+
+    fn take_nal(&mut self, len: usize) -> anyhow::Result<Option<NalUnit>> {
+        if len > MAX_VIDEO_FRAME_BYTES {
+            *self = Self::default();
+            anyhow::bail!("H.264 NAL exceeds {MAX_VIDEO_FRAME_BYTES} bytes");
         }
-        if self.buf.len() <= 4 {
-            self.buf.clear();
-            return None;
-        }
-        let raw = self.buf.split().freeze();
-        let nal_type = raw.get(4).map(|b| b & 0x1f).unwrap_or(0);
-        Some(NalUnit {
+        let raw = self.buf.split_to(len).freeze();
+        let Some(header) = raw.get(self.start_code_len) else {
+            return Ok(None);
+        };
+        let nal_type = header & 0x1f;
+        Ok(Some(NalUnit {
             nal_type,
-            is_keyframe: matches!(nal_type, 5 | 7),
+            is_keyframe: nal_type == 5,
             data: raw,
-        })
+        }))
     }
 }
 
-fn find_start_code(buf: &[u8], from: usize) -> Option<usize> {
-    if buf.len() < from + 4 {
-        return None;
+fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+    for pos in from..buf.len().saturating_sub(2) {
+        if buf[pos..].starts_with(&[0, 0, 0, 1]) {
+            return Some((pos, 4));
+        }
+        if buf[pos..].starts_with(&[0, 0, 1]) {
+            return Some((pos, 3));
+        }
     }
-    buf[from..]
-        .windows(4)
-        .position(|w| w == [0, 0, 0, 1])
-        .map(|pos| from + pos)
+    None
 }
 
 #[cfg(test)]
@@ -333,17 +362,17 @@ mod tests {
         let mut splitter = AnnexBNalSplitter::default();
         let stream = [
             0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, // SPS (type 7)
-            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, // IDR (type 5)
+            0, 0, 1, 0x65, 0x88, 0x84, 0x21, // IDR (type 5), three-byte start code
             0, 0, 0, 1, 0x41, 0x9a, 0x01, 0x02, // P-slice (type 1)
         ];
-        let mut units = splitter.push(&stream[..10]);
-        units.extend(splitter.push(&stream[10..]));
-        if let Some(last) = splitter.flush() {
+        let mut units = splitter.push(&stream[..10]).unwrap();
+        units.extend(splitter.push(&stream[10..]).unwrap());
+        if let Some(last) = splitter.flush().unwrap() {
             units.push(last);
         }
         assert_eq!(units.len(), 3);
         assert_eq!(units[0].nal_type, 7);
-        assert!(units[0].is_keyframe);
+        assert!(!units[0].is_keyframe);
         assert_eq!(units[1].nal_type, 5);
         assert!(units[1].is_keyframe);
         assert_eq!(units[2].nal_type, 1);
