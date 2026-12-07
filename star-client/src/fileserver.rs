@@ -190,7 +190,7 @@ fn render_listing(root: &Path, dir: &Path, url_path: &str) -> std::io::Result<St
         breadcrumb.push_str(" / ");
         breadcrumb.push_str(&format!(
             "<a href=\"{}\">{}</a>",
-            html_escape(&acc),
+            encode_url_path(&acc),
             html_escape(seg)
         ));
     }
@@ -202,7 +202,7 @@ fn render_listing(root: &Path, dir: &Path, url_path: &str) -> std::io::Result<St
         let parent = parent_url(url_path);
         rows.push_str(&format!(
             "<li class=\"dir\"><a href=\"{}\">../</a></li>",
-            html_escape(&parent)
+            encode_url_path(&parent)
         ));
     }
     for (name, is_dir, size) in &entries {
@@ -210,14 +210,14 @@ fn render_listing(root: &Path, dir: &Path, url_path: &str) -> std::io::Result<St
             let href = format!("{}{}/", url_path, name);
             rows.push_str(&format!(
                 "<li class=\"dir\"><a href=\"{}\">{}/</a></li>",
-                html_escape(&href),
+                encode_url_path(&href),
                 html_escape(name)
             ));
         } else {
             let href = format!("{}{}", url_path, name);
             rows.push_str(&format!(
                 "<li class=\"file\"><a href=\"{}\" download>{}</a> <span class=\"size\">{}</span></li>",
-                html_escape(&href),
+                encode_url_path(&href),
                 html_escape(name),
                 human_size(*size)
             ));
@@ -265,6 +265,23 @@ fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+/// Encode a decoded path, retaining separators and URL-unreserved bytes.
+/// The resulting ASCII is also safe inside an HTML attribute.
+fn encode_url_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 15) as usize] as char);
+        }
+    }
+    encoded
 }
 
 /// Human-readable byte size.
@@ -505,7 +522,7 @@ async fn upload_handler(
             redirect_to.push('/');
         }
     }
-    Redirect::to(&redirect_to).into_response()
+    Redirect::to(&encode_url_path(&redirect_to)).into_response()
 }
 
 /// Minimal percent-decoding for request paths (`%XX` → byte). Invalid escapes
