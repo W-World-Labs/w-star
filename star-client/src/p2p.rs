@@ -150,6 +150,7 @@ pub async fn run_p2p_host(
     region: Option<&str>,
     opts: P2pBridgeOptions,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(local_udp_port != 0, "local UDP target port must be nonzero");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?;
@@ -303,8 +304,9 @@ pub async fn run_p2p_join(
     .await?;
 
     let local_listen = Arc::new(UdpSocket::bind(format!("127.0.0.1:{listen_port}")).await?);
+    let listen_addr = local_listen.local_addr()?;
     eprintln!(
-        "Direct P2P path established with {peer_addr}! Point your client to 127.0.0.1:{listen_port}"
+        "Direct P2P path established with {peer_addr}! Point your client to {listen_addr} (one local client per bridge)"
     );
     bridge_direct_udp(
         local_listen,

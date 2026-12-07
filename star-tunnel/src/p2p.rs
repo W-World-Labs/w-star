@@ -225,21 +225,16 @@ pub async fn punch_udp_hole(
         let step = remaining.min(Duration::from_millis(40));
         match tokio::time::timeout(step, local_socket.recv_from(&mut buf)).await {
             Ok(Ok((len, peer))) => {
-                if len == PUNCH_PKT_LEN
-                    && &buf[..8] == PUNCH_MAGIC
-                    && buf[9..PUNCH_PKT_LEN] == session_token
-                {
-                    match buf[8] {
-                        PUNCH_SYN => {
-                            let _ = local_socket.send_to(&ack, peer).await;
-                        }
-                        PUNCH_ACK => {
-                            // Reply once more so the peer exits its punch loop promptly too.
-                            let _ = local_socket.send_to(&ack, peer).await;
-                            return Ok(peer);
-                        }
-                        _ => {}
+                match punch_packet_kind(&buf[..len], &session_token) {
+                    Some(PUNCH_SYN) => {
+                        let _ = local_socket.send_to(&ack, peer).await;
                     }
+                    Some(PUNCH_ACK) => {
+                        // Reply once more so the peer exits its punch loop promptly too.
+                        let _ = local_socket.send_to(&ack, peer).await;
+                        return Ok(peer);
+                    }
+                    _ => {}
                 }
             }
             Ok(Err(err)) => return Err(err.into()),
@@ -258,6 +253,14 @@ fn build_punch_packet(kind: u8, token: &[u8; PUNCH_TOKEN_LEN]) -> [u8; PUNCH_PKT
     pkt[8] = kind;
     pkt[9..].copy_from_slice(token);
     pkt
+}
+
+fn punch_packet_kind(raw: &[u8], token: &[u8; PUNCH_TOKEN_LEN]) -> Option<u8> {
+    if raw.len() == PUNCH_PKT_LEN && &raw[..8] == PUNCH_MAGIC && &raw[9..] == token {
+        Some(raw[8])
+    } else {
+        None
+    }
 }
 
 /// Encode a direct P2P data packet bound to `session_token`.
@@ -282,6 +285,7 @@ pub fn decode_direct_datagram(raw: &[u8], expected_token: &[u8; PUNCH_TOKEN_LEN]
 
 /// Bridge a connected local UDP service or a local listener to a punched peer.
 /// Both directions stop together on error, cancellation, or 60 seconds of inactivity.
+/// A listener accepts one local client for the lifetime of this bridge.
 pub async fn bridge_direct_udp(
     local: Arc<UdpSocket>,
     p2p: Arc<UdpSocket>,
@@ -299,7 +303,14 @@ pub async fn bridge_direct_udp(
         let mut pacer = Pacer::new(bitrate_bps);
         loop {
             let (n, source) = local.recv_from(&mut buf).await?;
-            *caller.lock().unwrap() = Some(source);
+            {
+                let mut caller = caller.lock().unwrap();
+                match *caller {
+                    Some(expected) if expected != source => continue,
+                    None => *caller = Some(source),
+                    _ => {}
+                }
+            }
             activity.notify_one();
             for packet in fec.encode(&buf[..n])? {
                 let wire = encode_direct_datagram(&token, &packet);
@@ -314,6 +325,13 @@ pub async fn bridge_direct_udp(
         loop {
             let (n, source) = p2p.recv_from(&mut buf).await?;
             if source != peer {
+                continue;
+            }
+            if punch_packet_kind(&buf[..n], &token) == Some(PUNCH_SYN) {
+                // The peer may still be punching after its final ACK was lost.
+                // Acknowledge SYNs only; reflecting ACKs would create an echo loop.
+                p2p.send_to(&build_punch_packet(PUNCH_ACK, &token), peer)
+                    .await?;
                 continue;
             }
             let Some(payload) = decode_direct_datagram(&buf[..n], &token) else {
