@@ -1,9 +1,34 @@
 //! W-ID authenticated user machine management CLI (`star machines list|add|rename|remove|connect`).
 
-use crate::p2p::{P2pBridgeOptions, run_p2p_join};
+use std::time::Duration;
+
+use crate::p2p::{P2pBridgeOptions, parse_session_token_16, run_p2p_join};
+
+fn machine_client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()?)
+}
+
+fn required_string<'a>(body: &'a serde_json::Value, pointer: &str) -> anyhow::Result<&'a str> {
+    body.pointer(pointer)
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("invalid machine response: missing or empty {pointer}"))
+}
+
+fn machine_name(name: &str) -> anyhow::Result<&str> {
+    let name = name.trim();
+    anyhow::ensure!(
+        !name.is_empty() && name.chars().count() <= 64,
+        "machine name must be 1..=64 characters"
+    );
+    Ok(name)
+}
 
 pub async fn list_machines(control_url: &str, w_id_token: &str) -> anyhow::Result<()> {
-    let http = reqwest::Client::new();
+    let http = machine_client()?;
     let url = format!("{}/v1/machines", control_url.trim_end_matches('/'));
     let resp = http.get(&url).bearer_auth(w_id_token).send().await?;
     if !resp.status().is_success() {
@@ -14,7 +39,9 @@ pub async fn list_machines(control_url: &str, w_id_token: &str) -> anyhow::Resul
         );
     }
     let body: serde_json::Value = resp.json().await?;
-    let machines = body["machines"].as_array().cloned().unwrap_or_default();
+    let machines = body["machines"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid machine response: missing machines array"))?;
     if machines.is_empty() {
         println!("No machines bound to your account yet. Run `star machines add <NAME>`.");
         return Ok(());
@@ -24,9 +51,9 @@ pub async fn list_machines(control_url: &str, w_id_token: &str) -> anyhow::Resul
         "ID", "NAME", "STATUS", "OS/ARCH", "ENCODER", "P99 RTT"
     );
     for m in machines {
-        let id = m["id"].as_str().unwrap_or("-");
-        let name = m["name"].as_str().unwrap_or("-");
-        let status = m["status"].as_str().unwrap_or("offline");
+        let id = required_string(m, "/id")?;
+        let name = required_string(m, "/name")?;
+        let status = required_string(m, "/status")?;
         let os_arch = match (m["os"].as_str(), m["arch"].as_str()) {
             (Some(o), Some(a)) => format!("{o}/{a}"),
             (Some(o), None) => o.to_string(),
@@ -43,7 +70,8 @@ pub async fn list_machines(control_url: &str, w_id_token: &str) -> anyhow::Resul
 }
 
 pub async fn add_machine(control_url: &str, w_id_token: &str, name: &str) -> anyhow::Result<()> {
-    let http = reqwest::Client::new();
+    let name = machine_name(name)?;
+    let http = machine_client()?;
     let url = format!("{}/v1/machines", control_url.trim_end_matches('/'));
     let resp = http
         .post(&url)
@@ -63,8 +91,9 @@ pub async fn add_machine(control_url: &str, w_id_token: &str, name: &str) -> any
         );
     }
     let body: serde_json::Value = resp.json().await?;
-    let id = body["machine"]["id"].as_str().unwrap_or("");
-    let tok = body["machine_token"].as_str().unwrap_or("");
+    let id = required_string(&body, "/machine/id")?;
+    let name = required_string(&body, "/machine/name")?;
+    let tok = required_string(&body, "/machine_token")?;
     println!();
     println!("Machine bound to your W-ID account:");
     println!("  Machine ID    : {id}");
@@ -83,7 +112,8 @@ pub async fn rename_machine(
     machine_id: &str,
     new_name: &str,
 ) -> anyhow::Result<()> {
-    let http = reqwest::Client::new();
+    let new_name = machine_name(new_name)?;
+    let http = machine_client()?;
     let url = format!(
         "{}/v1/machines/{machine_id}",
         control_url.trim_end_matches('/')
@@ -101,7 +131,13 @@ pub async fn rename_machine(
             resp.text().await.unwrap_or_default()
         );
     }
-    println!("Renamed {machine_id} -> {new_name}");
+    let body: serde_json::Value = resp.json().await?;
+    anyhow::ensure!(
+        required_string(&body, "/machine/id")? == machine_id,
+        "rename response identifies a different machine"
+    );
+    let name = required_string(&body, "/machine/name")?;
+    println!("Renamed {machine_id} -> {name}");
     Ok(())
 }
 
@@ -110,7 +146,7 @@ pub async fn remove_machine(
     w_id_token: &str,
     machine_id: &str,
 ) -> anyhow::Result<()> {
-    let http = reqwest::Client::new();
+    let http = machine_client()?;
     let url = format!(
         "{}/v1/machines/{machine_id}",
         control_url.trim_end_matches('/')
@@ -123,6 +159,11 @@ pub async fn remove_machine(
             resp.text().await.unwrap_or_default()
         );
     }
+    let body: serde_json::Value = resp.json().await?;
+    anyhow::ensure!(
+        body["ok"].as_bool() == Some(true) && required_string(&body, "/deleted")? == machine_id,
+        "delete response did not confirm the requested machine"
+    );
     println!("Unbound and revoked {machine_id}");
     Ok(())
 }
@@ -135,7 +176,7 @@ pub async fn connect_machine(
     auto_join: bool,
     opts: P2pBridgeOptions,
 ) -> anyhow::Result<()> {
-    let http = reqwest::Client::new();
+    let http = machine_client()?;
     let url = format!(
         "{}/v1/machines/{machine_id}/connect",
         control_url.trim_end_matches('/')
@@ -154,13 +195,14 @@ pub async fn connect_machine(
         );
     }
     let body: serde_json::Value = resp.json().await?;
-    let session_id = body["session_id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing session_id"))?;
-    let session_token = body["session_token"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing session_token"))?;
-    let name = body["machine"]["name"].as_str().unwrap_or(machine_id);
+    let session_id = required_string(&body, "/session_id")?;
+    let session_token = required_string(&body, "/session_token")?;
+    parse_session_token_16(session_token)?;
+    anyhow::ensure!(
+        required_string(&body, "/machine/id")? == machine_id,
+        "connect response identifies a different machine"
+    );
+    let name = required_string(&body, "/machine/name")?;
 
     eprintln!("Queued remote connect wake signal for '{name}' ({machine_id})");
     eprintln!("  Session ID : {session_id}");

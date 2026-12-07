@@ -26,6 +26,8 @@ Sign in with `star login`, then register a host using `star machines add "Office
 star-remote host --machine-token "$STAR_MACHINE_TOKEN" --local-udp-port 9000
 ```
 
+Machine management commands use a 5-second connection timeout and a 10-second total request timeout, including response bodies. They reject incomplete responses instead of printing empty credentials or reporting an unconfirmed operation as successful. Names are trimmed and limited to 64 Unicode characters.
+
 On the viewer machine, run `star machines connect <machine-id> --join --listen-port 9000` and point the local UDP application at `127.0.0.1:9000`. The dashboard also provides a short-lived `star p2p join` command. Either peer can arrive first; the host and viewer wait for each other's candidates. Multiple active interfaces are advertised so a VPN's default route does not hide the LAN address. Self-hosted installations should pass the same `--control` URL on both ends.
 
 This forwards one UDP service. The direct bridge uses application-provided encryption; full desktop capture, audio and input integration remains a separate prototype. Automatic relay fallback for this CLI flow is not implemented. An inactive bridge closes after 60 seconds; revoking the machine token stops the host at its next heartbeat. Hosts allow at most four simultaneous sessions.
