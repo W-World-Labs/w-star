@@ -254,14 +254,16 @@ pub async fn handle_http_proxy(
                     if req_bytes > 256 * 1024 * 1024 {
                         return Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
                     }
-                    let size = format!("{:x}\r\n", chunk.len());
-                    if write_tunnel_chunked(&swriter, size.as_bytes())
-                        .await
-                        .is_err()
-                        || write_tunnel_chunked(&swriter, &chunk).await.is_err()
-                        || write_tunnel_chunked(&swriter, b"\r\n").await.is_err()
-                    {
-                        return Err((StatusCode::BAD_GATEWAY, "tunnel write failed mid-body"));
+                    // Keep each HTTP chunk in one bounded mux write. Tiny
+                    // framing-only frames waste receive credits and can arrive
+                    // at the origin after it has already rejected the request.
+                    for piece in chunk.chunks(TUNNEL_WRITE_CHUNK - 32) {
+                        let mut framed = format!("{:x}\r\n", piece.len()).into_bytes();
+                        framed.extend_from_slice(piece);
+                        framed.extend_from_slice(b"\r\n");
+                        if swriter.write(&framed).await.is_err() {
+                            return Err((StatusCode::BAD_GATEWAY, "tunnel write failed mid-body"));
+                        }
                     }
                 }
                 if write_tunnel_chunked(&swriter, b"0\r\n\r\n").await.is_err() {

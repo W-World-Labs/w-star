@@ -8,7 +8,7 @@ The control plane serves its current API contract at `/openapi.json` (also `/api
 
 ## Relay clusters and CDN integration
 
-Agents currently own their tunnel connections locally. A load balancer must send a tunnel to its owning agent; cross-agent forwarding and automatic ownership migration are not implemented. The [relay and W-CDN integration analysis](docs/relay-cdn-integration.md) describes the verified boundaries, a staged implementation and acceptance criteria.
+Agents currently own their tunnel connections locally. A load balancer must send a tunnel to its owning agent; cross-agent forwarding and automatic ownership migration are not implemented. W-CDN now supports an explicitly bound, uncached tunnel origin with streaming uploads and WebSocket forwarding. The [relay and W-CDN integration guide](docs/relay-cdn-integration.md) describes configuration, compatibility boundaries and the remaining ownership work.
 
 ## Build
 
