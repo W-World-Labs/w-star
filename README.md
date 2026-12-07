@@ -58,6 +58,8 @@ An explicit registration rejection exits with status 1 and explains the failure 
 
 TCP tunnels connect to the local service as soon as a public connection arrives, so services can send a greeting before the public client writes. This requires an updated agent and client or SDK; older clients still open the local connection on the first incoming payload.
 
+Updated agents, clients and SDKs negotiate per-stream flow control during registration. Reliable DATA waits for receive credits when an application is slow, while other streams and control messages can continue. Each stream permits 32 outstanding frames and returns credits in batches as data is consumed; unreliable datagrams retain their existing drop policy. Older peers that ignore the negotiation keep the legacy bounded queue/reset behavior, so both ends need updating for reliable-stream backpressure. Low-level Multiplexer users advertise support with `negotiate_flow_control` before their application registration exchange.
+
 HTTP tunnels support HTTP/1.1 WebSocket upgrades, including subprotocols, authentication headers and opaque bidirectional frames. Upgrade requests must not contain a body. The local application handles WebSocket authentication and protocol negotiation; HTTP/2 extended CONNECT and other upgrade protocols are not supported. Tunnel hostnames below `STAR_AGENT_DOMAIN` own their full path space, including `/ws`, `/v1/health` and `/v1/probe`; agent endpoints remain available on the agent host.
 
 Front proxies must also support early responses during an incomplete upload. See the [HTTP ingress notes](docs/http-ingress.md) for Caddy's HTTP/1 duplex option and end-to-end acceptance boundaries.

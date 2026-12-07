@@ -733,8 +733,12 @@ async fn handle_tunnel_session(
     state: Arc<AppState>,
     traceparent: Option<&str>,
 ) -> &'static str {
+    let registration = async {
+        mux.negotiate_flow_control().await?;
+        mux.recv_control().await
+    };
     let register_msg =
-        match tokio::time::timeout(std::time::Duration::from_secs(10), mux.recv_control()).await {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), registration).await {
             Ok(Ok(msg)) => msg,
             _ => {
                 tracing::warn!("Client failed to register within timeout");

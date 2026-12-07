@@ -132,6 +132,14 @@ pub enum ControlMessage {
     },
 
     // Bidirectional
+    // Optional mux negotiation; older peers ignore unknown control messages.
+    StreamFlowControl {
+        version: u8,
+    },
+    StreamWindow {
+        stream_id: u32,
+        credits: u16,
+    },
     StreamClose {
         stream_id: u32,
         reason: CloseReason,

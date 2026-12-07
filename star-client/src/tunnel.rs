@@ -90,6 +90,7 @@ pub async fn run_tunnel_with_options(
         };
 
         let registration = async {
+            mux.negotiate_flow_control().await?;
             mux.send_control(register).await?;
             mux.recv_control().await
         };

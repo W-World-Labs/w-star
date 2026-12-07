@@ -111,6 +111,7 @@ impl StarClient {
 
         // Sending registration and waiting for Assigned share one deadline.
         let registration = async {
+            mux.negotiate_flow_control().await?;
             mux.send_control(register).await?;
             mux.recv_control().await
         };

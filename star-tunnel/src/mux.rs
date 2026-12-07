@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 
 use bytes::Bytes;
 use star_proto::{ControlMessage, FRAME_HEADER_LEN, Frame, FrameFlags, FrameType};
@@ -15,6 +15,9 @@ use crate::transport::Transport;
 
 const DEFAULT_MAX_STREAMS: usize = 256;
 const STREAM_BUFFER_SIZE: usize = 64;
+// Frames, not bytes: every DATA payload already has a 65535-byte protocol cap.
+const STREAM_WINDOW: usize = STREAM_BUFFER_SIZE / 2;
+const WINDOW_UPDATE_BATCH: usize = STREAM_WINDOW / 2;
 const OUTBOUND_BUFFER_SIZE: usize = 128;
 const PRIORITY_BUFFER_SIZE: usize = 64;
 const DATAGRAM_QUEUE_SIZE: usize = 64;
@@ -108,9 +111,46 @@ struct OutboundRouter {
     metrics: Arc<LinkMetrics>,
     supports_unreliable_datagrams: bool,
     max_datagram_payload: Option<usize>,
+    flow_advertised: Arc<AtomicBool>,
+    flow_control: Arc<AtomicBool>,
 }
 
 impl OutboundRouter {
+    async fn send_stream_data(
+        &self,
+        frame: Frame,
+        credits: &Semaphore,
+        closed: &AtomicBool,
+    ) -> Result<(), TunnelError> {
+        if frame.payload.is_empty() {
+            return Ok(());
+        }
+        let permit = if self.flow_control.load(Ordering::Acquire) {
+            Some(credits.acquire().await.map_err(|_| {
+                if closed.load(Ordering::Acquire) {
+                    std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()
+                } else {
+                    TunnelError::ConnectionClosed
+                }
+            })?)
+        } else {
+            None
+        };
+        if closed.load(Ordering::Acquire) {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+        }
+        if frame.is_high_priority() {
+            self.send_priority(frame).await?;
+        } else {
+            self.send_normal(frame).await?;
+        }
+        // Cancellation before enqueue returns the permit automatically.
+        if let Some(permit) = permit {
+            permit.forget();
+        }
+        Ok(())
+    }
+
     fn reset_stream(&self, stream_id: u32) -> Result<(), TunnelError> {
         self.priority_tx
             .try_send(Frame::reset(stream_id))
@@ -147,6 +187,40 @@ impl OutboundRouter {
             }
             Err(()) => Err(TunnelError::ConnectionClosed),
         }
+    }
+}
+
+/// Credits return only as this stream's application consumes queued frames.
+/// Waiting for an update's outbound slot never blocks the mux receive loop.
+struct StreamReceiver {
+    rx: mpsc::Receiver<Bytes>,
+    stream_id: u32,
+    consumed: usize,
+    outbound: OutboundRouter,
+}
+
+impl StreamReceiver {
+    async fn recv(&mut self) -> Result<Option<Bytes>, TunnelError> {
+        if self.consumed >= WINDOW_UPDATE_BATCH
+            && self.outbound.flow_control.load(Ordering::Acquire)
+        {
+            let payload = ControlMessage::StreamWindow {
+                stream_id: self.stream_id,
+                credits: self.consumed as u16,
+            }
+            .encode()?;
+            self.outbound
+                .send_priority(Frame::new_control(payload)?)
+                .await?;
+            self.consumed = 0;
+        }
+        let data = self.rx.recv().await;
+        if data.as_ref().is_some_and(|data| !data.is_empty())
+            && self.outbound.flow_control.load(Ordering::Acquire)
+        {
+            self.consumed += 1;
+        }
+        Ok(data)
     }
 }
 
@@ -188,6 +262,7 @@ async fn shutdown_stream_write(
     stream_id: u32,
     reset: &watch::Receiver<bool>,
     closed: &AtomicBool,
+    credits: &Semaphore,
     outbound: &OutboundRouter,
 ) -> Result<(), TunnelError> {
     if *reset.borrow() {
@@ -197,6 +272,7 @@ async fn shutdown_stream_write(
         stream_io(reset, outbound.send_normal(Frame::close(stream_id))).await?;
         // A cancelled/failed send must not leave an unsent FIN marked complete.
         closed.store(true, Ordering::Release);
+        credits.close();
     }
     Ok(())
 }
@@ -210,7 +286,8 @@ pub struct MuxStream {
     pub stream_id: u32,
     reset: watch::Receiver<bool>,
     write_closed: Arc<AtomicBool>,
-    rx: mpsc::Receiver<Bytes>,
+    write_credits: Arc<Semaphore>,
+    rx: StreamReceiver,
     dgram_rx: Arc<DatagramQueue<Bytes>>,
     outbound: OutboundRouter,
     partial: Bytes,
@@ -233,7 +310,7 @@ impl MuxStream {
             return Ok(n);
         }
 
-        match stream_io(&self.reset, async { Ok(self.rx.recv().await) }).await? {
+        match stream_io(&self.reset, self.rx.recv()).await? {
             Some(data) if data.is_empty() => {
                 self.closed = true;
                 Ok(0)
@@ -261,13 +338,23 @@ impl MuxStream {
         check_stream_write(&self.reset, &self.write_closed)?;
         let frame = Frame::new_data(self.stream_id, Bytes::copy_from_slice(data))
             .map_err(TunnelError::Protocol)?;
-        stream_io(&self.reset, self.outbound.send_normal(frame)).await
+        stream_io(
+            &self.reset,
+            self.outbound
+                .send_stream_data(frame, &self.write_credits, &self.write_closed),
+        )
+        .await
     }
 
     pub async fn write_bytes(&self, data: Bytes) -> Result<(), TunnelError> {
         check_stream_write(&self.reset, &self.write_closed)?;
         let frame = Frame::new_data(self.stream_id, data).map_err(TunnelError::Protocol)?;
-        stream_io(&self.reset, self.outbound.send_normal(frame)).await
+        stream_io(
+            &self.reset,
+            self.outbound
+                .send_stream_data(frame, &self.write_credits, &self.write_closed),
+        )
+        .await
     }
 
     /// Write a reliable payload on the high-priority lane (jumps ahead of bulk data).
@@ -275,7 +362,12 @@ impl MuxStream {
         check_stream_write(&self.reset, &self.write_closed)?;
         let frame = Frame::new_priority_data(self.stream_id, Bytes::copy_from_slice(data))
             .map_err(TunnelError::Protocol)?;
-        stream_io(&self.reset, self.outbound.send_priority(frame)).await
+        stream_io(
+            &self.reset,
+            self.outbound
+                .send_stream_data(frame, &self.write_credits, &self.write_closed),
+        )
+        .await
     }
 
     /// Send an unreliable real-time datagram (drop-oldest on congestion, native QUIC DATAGRAM when available).
@@ -298,6 +390,7 @@ impl MuxStream {
             self.stream_id,
             &self.reset,
             &self.write_closed,
+            &self.write_credits,
             &self.outbound,
         )
         .await
@@ -378,6 +471,7 @@ impl MuxStream {
                 stream_id: self.stream_id,
                 reset: self.reset,
                 write_closed: self.write_closed,
+                write_credits: self.write_credits,
                 outbound: self.outbound,
             },
         )
@@ -387,7 +481,7 @@ impl MuxStream {
 /// Read half of a MuxStream.
 pub struct MuxStreamReader {
     reset: watch::Receiver<bool>,
-    rx: mpsc::Receiver<Bytes>,
+    rx: StreamReceiver,
     dgram_rx: Arc<DatagramQueue<Bytes>>,
     partial: Bytes,
     framed_buf: bytes::BytesMut,
@@ -408,7 +502,7 @@ impl MuxStreamReader {
             self.partial = self.partial.slice(n..);
             return Ok(n);
         }
-        match stream_io(&self.reset, async { Ok(self.rx.recv().await) }).await? {
+        match stream_io(&self.reset, self.rx.recv()).await? {
             Some(data) if data.is_empty() => {
                 self.closed = true;
                 Ok(0)
@@ -463,7 +557,7 @@ impl MuxStreamReader {
 }
 
 async fn recv_length_prefixed(
-    rx: &mut mpsc::Receiver<Bytes>,
+    rx: &mut StreamReceiver,
     buf: &mut bytes::BytesMut,
     closed: &mut bool,
     max_len: usize,
@@ -496,7 +590,7 @@ async fn recv_length_prefixed(
                 .into())
             };
         }
-        match rx.recv().await {
+        match rx.recv().await? {
             Some(data) if data.is_empty() => {
                 *closed = true;
             }
@@ -517,6 +611,7 @@ pub struct MuxStreamWriter {
     stream_id: u32,
     reset: watch::Receiver<bool>,
     write_closed: Arc<AtomicBool>,
+    write_credits: Arc<Semaphore>,
     outbound: OutboundRouter,
 }
 
@@ -525,14 +620,24 @@ impl MuxStreamWriter {
         check_stream_write(&self.reset, &self.write_closed)?;
         let frame = Frame::new_data(self.stream_id, Bytes::copy_from_slice(data))
             .map_err(TunnelError::Protocol)?;
-        stream_io(&self.reset, self.outbound.send_normal(frame)).await
+        stream_io(
+            &self.reset,
+            self.outbound
+                .send_stream_data(frame, &self.write_credits, &self.write_closed),
+        )
+        .await
     }
 
     pub async fn write_priority(&self, data: &[u8]) -> Result<(), TunnelError> {
         check_stream_write(&self.reset, &self.write_closed)?;
         let frame = Frame::new_priority_data(self.stream_id, Bytes::copy_from_slice(data))
             .map_err(TunnelError::Protocol)?;
-        stream_io(&self.reset, self.outbound.send_priority(frame)).await
+        stream_io(
+            &self.reset,
+            self.outbound
+                .send_stream_data(frame, &self.write_credits, &self.write_closed),
+        )
+        .await
     }
 
     pub fn send_datagram(&self, data: Bytes) -> Result<(), TunnelError> {
@@ -561,6 +666,7 @@ impl MuxStreamWriter {
             self.stream_id,
             &self.reset,
             &self.write_closed,
+            &self.write_credits,
             &self.outbound,
         )
         .await
@@ -569,6 +675,7 @@ impl MuxStreamWriter {
 
 #[derive(Clone)]
 struct StreamEntry {
+    write_credits: Arc<Semaphore>,
     reset: watch::Sender<bool>,
     // Retain reset signaling until both halves close. None means remote FIN.
     data_tx: Option<mpsc::Sender<Bytes>>,
@@ -674,6 +781,8 @@ impl Multiplexer {
             metrics: metrics.clone(),
             supports_unreliable_datagrams,
             max_datagram_payload,
+            flow_advertised: Arc::new(AtomicBool::new(false)),
+            flow_control: Arc::new(AtomicBool::new(false)),
         };
 
         let state = Arc::new(Mutex::new(MuxState {
@@ -741,12 +850,14 @@ impl Multiplexer {
             self.request_shutdown();
             return Err(TunnelError::ConnectionClosed);
         }
+        let write_credits = Arc::new(Semaphore::new(STREAM_WINDOW));
         let (reset_tx, reset_rx) = watch::channel(false);
         let (data_tx, data_rx) = mpsc::channel(STREAM_BUFFER_SIZE);
         let dgram_q = DatagramQueue::new(DATAGRAM_QUEUE_SIZE);
         state.streams.insert(
             stream_id,
             StreamEntry {
+                write_credits: write_credits.clone(),
                 reset: reset_tx,
                 data_tx: Some(data_tx),
                 dgram_q: dgram_q.clone(),
@@ -758,7 +869,13 @@ impl Multiplexer {
             stream_id,
             reset: reset_rx,
             write_closed: Arc::new(AtomicBool::new(false)),
-            rx: data_rx,
+            write_credits,
+            rx: StreamReceiver {
+                rx: data_rx,
+                stream_id,
+                consumed: 0,
+                outbound: self.outbound.clone(),
+            },
             dgram_rx: dgram_q,
             outbound: self.outbound.clone(),
             partial: Bytes::new(),
@@ -816,6 +933,20 @@ impl Multiplexer {
         let payload = msg.encode().map_err(TunnelError::Protocol)?;
         let frame = Frame::new_control(payload).map_err(TunnelError::Protocol)?;
         self.outbound.send_priority(frame).await
+    }
+
+    /// Advertise bounded reliable-stream credits before application registration.
+    /// Peers that do not understand the message retain the legacy queue policy.
+    /// A new peer answers before forwarding subsequent application control messages.
+    pub async fn negotiate_flow_control(&self) -> Result<(), TunnelError> {
+        if !self.state.lock().await.streams.is_empty() {
+            return Err(TunnelError::ConnectionClosed);
+        }
+        if !self.outbound.flow_advertised.swap(true, Ordering::AcqRel) {
+            self.send_control(ControlMessage::StreamFlowControl { version: 1 })
+                .await?;
+        }
+        Ok(())
     }
 
     /// Probe link health with correlated acknowledgments and bounded sends.
@@ -1065,7 +1196,10 @@ async fn run_event_loop<T: Transport>(
         state
             .streams
             .drain()
-            .map(|(_, entry)| (entry.data_tx, entry.dgram_q))
+            .map(|(_, entry)| {
+                entry.write_credits.close();
+                (entry.data_tx, entry.dgram_q)
+            })
             .collect::<Vec<_>>()
     };
     for (tx, dq) in entries {
@@ -1100,10 +1234,12 @@ async fn inbound_stream_entry(
         return Ok(None);
     }
 
+    let write_credits = Arc::new(Semaphore::new(STREAM_WINDOW));
     let (reset_tx, reset_rx) = watch::channel(false);
     let (data_tx, data_rx) = mpsc::channel(STREAM_BUFFER_SIZE);
     let dgram_q = DatagramQueue::new(DATAGRAM_QUEUE_SIZE);
     let entry = StreamEntry {
+        write_credits: write_credits.clone(),
         reset: reset_tx,
         data_tx: Some(data_tx),
         dgram_q: dgram_q.clone(),
@@ -1113,7 +1249,13 @@ async fn inbound_stream_entry(
         stream_id,
         reset: reset_rx,
         write_closed: Arc::new(AtomicBool::new(false)),
-        rx: data_rx,
+        write_credits,
+        rx: StreamReceiver {
+            rx: data_rx,
+            stream_id,
+            consumed: 0,
+            outbound: outbound.clone(),
+        },
         dgram_rx: dgram_q,
         outbound: outbound.clone(),
         partial: Bytes::new(),
@@ -1174,6 +1316,41 @@ async fn dispatch_inbound_frame(
         }
 
         FrameType::Control => match ControlMessage::decode(&frame.payload) {
+            Ok(ControlMessage::StreamFlowControl { version: 1 }) => {
+                let state = state.lock().await;
+                if !outbound.flow_control.load(Ordering::Acquire) && !state.streams.is_empty() {
+                    // Switching credit accounting halfway through a stream would
+                    // count frames inconsistently between its two endpoints.
+                    return Err(TunnelError::ConnectionClosed);
+                }
+                if !outbound.flow_advertised.swap(true, Ordering::AcqRel) {
+                    let payload = ControlMessage::StreamFlowControl { version: 1 }.encode()?;
+                    outbound
+                        .priority_tx
+                        .try_send(Frame::new_control(payload)?)
+                        .map_err(|_| TunnelError::ConnectionClosed)?;
+                }
+                outbound.flow_control.store(true, Ordering::Release);
+            }
+            Ok(ControlMessage::StreamFlowControl { .. }) => {}
+            Ok(ControlMessage::StreamWindow { stream_id, credits }) => {
+                if !outbound.flow_control.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let state = state.lock().await;
+                if let Some(entry) = state.streams.get(&stream_id)
+                    && !entry.write_credits.is_closed()
+                {
+                    let credits = usize::from(credits);
+                    if credits == 0
+                        || credits > STREAM_WINDOW
+                        || entry.write_credits.available_permits() + credits > STREAM_WINDOW
+                    {
+                        return Err(TunnelError::ConnectionClosed);
+                    }
+                    entry.write_credits.add_permits(credits);
+                }
+            }
             Ok(ControlMessage::NewStream { stream_id, .. }) => {
                 if stream_id == 0 {
                     return Err(TunnelError::ConnectionClosed);
