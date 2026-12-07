@@ -10,19 +10,21 @@ use tokio::sync::mpsc;
 pub struct WsTransport {
     frame_tx: mpsc::Sender<Frame>,
     frame_rx: mpsc::Receiver<Frame>,
+    io_tasks: tokio::task::JoinSet<()>,
     alive: bool,
 }
 
 impl WsTransport {
     /// Wrap an axum WebSocket into a star-tunnel Transport.
-    /// Spawns background tasks for read/write conversion.
+    /// Owns the read/write tasks so closing or dropping the transport stops both.
     pub fn from_axum_ws(ws: WebSocket) -> Self {
         let (mut ws_sink, mut ws_stream) = ws.split();
         let (inbound_tx, inbound_rx) = mpsc::channel::<Frame>(128);
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Frame>(128);
+        let mut io_tasks = tokio::task::JoinSet::new();
 
         // Read loop: WS messages → Frames
-        tokio::spawn(async move {
+        io_tasks.spawn(async move {
             while let Some(Ok(msg)) = ws_stream.next().await {
                 match msg {
                     Message::Binary(data) => {
@@ -40,7 +42,7 @@ impl WsTransport {
         });
 
         // Write loop: Frames → WS messages
-        tokio::spawn(async move {
+        io_tasks.spawn(async move {
             while let Some(frame) = outbound_rx.recv().await {
                 let mut buf = BytesMut::new();
                 frame.encode(&mut buf);
@@ -57,6 +59,7 @@ impl WsTransport {
         Self {
             frame_tx: outbound_tx,
             frame_rx: inbound_rx,
+            io_tasks,
             alive: true,
         }
     }
@@ -83,6 +86,7 @@ impl Transport for WsTransport {
 
     async fn close(&mut self) -> Result<(), TunnelError> {
         self.alive = false;
+        self.io_tasks.shutdown().await;
         Ok(())
     }
 

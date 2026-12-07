@@ -10,6 +10,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 pub struct ClientWsTransport {
     frame_tx: mpsc::Sender<Frame>,
     frame_rx: mpsc::Receiver<Frame>,
+    io_tasks: tokio::task::JoinSet<()>,
     alive: bool,
 }
 
@@ -26,9 +27,10 @@ impl ClientWsTransport {
         let (mut ws_sink, mut ws_stream) = ws.split();
         let (inbound_tx, inbound_rx) = mpsc::channel::<Frame>(128);
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Frame>(128);
+        let mut io_tasks = tokio::task::JoinSet::new();
 
         // Read loop
-        tokio::spawn(async move {
+        io_tasks.spawn(async move {
             while let Some(Ok(msg)) = ws_stream.next().await {
                 match msg {
                     Message::Binary(data) => {
@@ -46,7 +48,7 @@ impl ClientWsTransport {
         });
 
         // Write loop
-        tokio::spawn(async move {
+        io_tasks.spawn(async move {
             while let Some(frame) = outbound_rx.recv().await {
                 let mut buf = BytesMut::new();
                 frame.encode(&mut buf);
@@ -63,6 +65,7 @@ impl ClientWsTransport {
         Self {
             frame_tx: outbound_tx,
             frame_rx: inbound_rx,
+            io_tasks,
             alive: true,
         }
     }
@@ -89,6 +92,7 @@ impl Transport for ClientWsTransport {
 
     async fn close(&mut self) -> Result<(), TunnelError> {
         self.alive = false;
+        self.io_tasks.shutdown().await;
         Ok(())
     }
 
