@@ -341,11 +341,20 @@ impl AgentRegistry {
     }
 
     fn allocate_port(&self, routes: &mut Routes) -> Result<u16, RegistryError> {
+        if self.port_range_start == 0 || self.port_range_start >= self.port_range_end {
+            return Err(RegistryError::InvalidPortRange {
+                start: self.port_range_start,
+                end: self.port_range_end,
+            });
+        }
         let range_size = self.port_range_end - self.port_range_start;
         for _ in 0..range_size {
             let port = routes.next_port;
-            routes.next_port = port.wrapping_add(1);
-            let port = self.port_range_start + (port % range_size);
+            routes.next_port = if port == self.port_range_end - 1 {
+                self.port_range_start
+            } else {
+                port + 1
+            };
             if !routes.port_index.contains_key(&port) {
                 return Ok(port);
             }
@@ -364,6 +373,9 @@ fn protocol_str(protocol: TunnelProtocol) -> &'static str {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
+    #[error("invalid public port range [{start}, {end}); require 1 <= start < end")]
+    InvalidPortRange { start: u16, end: u16 },
+
     #[error("no ports available in configured range")]
     NoPortsAvailable,
 

@@ -888,7 +888,8 @@ async fn handle_tunnel_session(
         control_tunnel_id,
     ) {
         Ok(info) => info,
-        Err(_) => {
+        Err(error) => {
+            tracing::warn!(%error, "tunnel registration failed");
             reject_tunnel(&mux, 5001, "tunnel registration failed").await;
             return "error";
         }

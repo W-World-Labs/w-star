@@ -41,9 +41,9 @@ pub struct AgentConfig {
     pub advertise_kcp: Option<String>,
     pub kcp_cert_file: Option<String>,
     pub kcp_key_file: Option<String>,
-    /// STAR_AGENT_TCP_PORT_START — TCP proxy port range start. Default 20000.
+    /// STAR_AGENT_TCP_PORT_START — inclusive TCP/UDP proxy port start, nonzero. Default 20000.
     pub tcp_port_start: u16,
-    /// STAR_AGENT_TCP_PORT_END — TCP proxy port range end. Default 30000.
+    /// STAR_AGENT_TCP_PORT_END — exclusive TCP/UDP proxy port end, greater than start. Default 30000.
     pub tcp_port_end: u16,
     /// Heartbeat cadence in seconds. Default 15.
     pub heartbeat_secs: u64,
