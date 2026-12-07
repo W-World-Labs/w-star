@@ -121,6 +121,7 @@ pub async fn handle_http_proxy(
         }
     };
 
+    let request_version = req.version();
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = req.headers().clone();
@@ -135,8 +136,8 @@ pub async fn handle_http_proxy(
         Err(_) => return (StatusCode::BAD_GATEWAY, "failed to open tunnel stream").into_response(),
     };
 
-    // Split the tunnel stream: write the request via `swriter`, read the
-    // response via `sreader`. Both move into the streaming-body task at the end.
+    // Split the tunnel stream so uploads and upstream responses can progress
+    // independently. The reader moves into the response-body task afterward.
     let stream_cleanup = HttpStreamCleanup {
         mux: mux.clone(),
         stream_id: stream.stream_id(),
@@ -144,114 +145,135 @@ pub async fn handle_http_proxy(
     };
     let (mut sreader, swriter) = stream.split();
 
-    // ── Stream the request through the tunnel (no whole-body buffering) ───
-    // The head forces `Connection: close` (so the upstream closes after
-    // responding — the EOF our response reader frames on) and drops inbound
-    // connection-management / framing headers; content-length is set below.
+    // Stream known-length requests; buffer unknown lengths before forwarding.
+    // The head requests upstream connection closure and strips hop-specific
+    // framing headers; the actual content length is added below.
     let inbound_len = headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
 
-    let mut body_stream = req.into_body().into_data_stream();
     let mut req_bytes: u64 = 0;
+    let mut upload_complete = false;
+    // Read the response while uploading: an origin may reject an upload before
+    // consuming its body. A final response cancels the remaining upload; no
+    // detached request task may keep forwarding after the handler finishes.
+    let parsed = {
+        let upload = async {
+            let mut body_stream = req.into_body().into_data_stream();
 
-    if let Some(len) = inbound_len {
-        // Stream path: forward the inbound content-length, then pipe body
-        // frames straight through — uploads of any size, no agent buffering.
-        head.extend_from_slice(format!("content-length: {len}\r\n\r\n").as_bytes());
-        if write_tunnel_chunked(&swriter, &head).await.is_err() {
-            stream_cleanup.close().await;
-            return (StatusCode::BAD_GATEWAY, "failed to write to tunnel").into_response();
-        }
-        let mut truncated = false;
-        while let Some(chunk) = body_stream.next().await {
-            let chunk = match chunk {
-                Ok(c) => c,
-                Err(_) => {
-                    truncated = true;
-                    break;
+            if let Some(len) = inbound_len {
+                // Stream path: forward the inbound content-length, then pipe body
+                // frames straight through — uploads of any size, no agent buffering.
+                head.extend_from_slice(format!("content-length: {len}\r\n\r\n").as_bytes());
+                if write_tunnel_chunked(&swriter, &head).await.is_err() {
+                    return Err((StatusCode::BAD_GATEWAY, "failed to write to tunnel"));
                 }
-            };
-            req_bytes += chunk.len() as u64;
-            if write_tunnel_chunked(&swriter, &chunk).await.is_err() {
-                stream_cleanup.close().await;
-                return (StatusCode::BAD_GATEWAY, "tunnel write failed mid-body").into_response();
-            }
-        }
-        // We committed `content-length: len`; if the inbound body ended/aborted
-        // short, the origin would block forever waiting for the missing bytes.
-        // Send a Close frame (releases the client bridge) and fail fast instead
-        // of reading a response that will never come.
-        if truncated || req_bytes < len {
-            stream_cleanup.close().await;
-            return (StatusCode::BAD_GATEWAY, "request body truncated").into_response();
-        }
-    } else {
-        // Chunked / unknown-length inbound (rare — browsers send content-length):
-        // buffer to learn the length, with a generous safety cap.
-        let mut buf: Vec<u8> = Vec::new();
-        while let Some(chunk) = body_stream.next().await {
-            let chunk = match chunk {
-                Ok(c) => c,
-                Err(_) => {
-                    stream_cleanup.close().await;
-                    return (StatusCode::BAD_GATEWAY, "request body truncated").into_response();
+                let mut truncated = false;
+                while let Some(chunk) = body_stream.next().await {
+                    let chunk = match chunk {
+                        Ok(c) => c,
+                        Err(_) => {
+                            truncated = true;
+                            break;
+                        }
+                    };
+                    req_bytes += chunk.len() as u64;
+                    if write_tunnel_chunked(&swriter, &chunk).await.is_err() {
+                        return Err((StatusCode::BAD_GATEWAY, "tunnel write failed mid-body"));
+                    }
                 }
-            };
-            if buf.len() + chunk.len() > 256 * 1024 * 1024 {
-                stream_cleanup.close().await;
-                return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
+                // We committed `content-length: len`; if the inbound body ended/aborted
+                // short, the origin would block forever waiting for the missing bytes.
+                // Reset the stream on failure instead of waiting for a response
+                // that the origin cannot produce.
+                if truncated || req_bytes < len {
+                    return Err((StatusCode::BAD_GATEWAY, "request body truncated"));
+                }
+            } else {
+                // Chunked / unknown-length inbound (rare — browsers send content-length):
+                // buffer to learn the length, with a generous safety cap.
+                let mut buf: Vec<u8> = Vec::new();
+                while let Some(chunk) = body_stream.next().await {
+                    let chunk = match chunk {
+                        Ok(c) => c,
+                        Err(_) => {
+                            return Err((StatusCode::BAD_GATEWAY, "request body truncated"));
+                        }
+                    };
+                    if buf.len() + chunk.len() > 256 * 1024 * 1024 {
+                        return Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                req_bytes = buf.len() as u64;
+                head.extend_from_slice(format!("content-length: {}\r\n\r\n", buf.len()).as_bytes());
+                if write_tunnel_chunked(&swriter, &head).await.is_err()
+                    || write_tunnel_chunked(&swriter, &buf).await.is_err()
+                {
+                    return Err((StatusCode::BAD_GATEWAY, "failed to write to tunnel"));
+                }
             }
-            buf.extend_from_slice(&chunk);
-        }
-        req_bytes = buf.len() as u64;
-        head.extend_from_slice(format!("content-length: {}\r\n\r\n", buf.len()).as_bytes());
-        if write_tunnel_chunked(&swriter, &head).await.is_err()
-            || write_tunnel_chunked(&swriter, &buf).await.is_err()
-        {
-            stream_cleanup.close().await;
-            return (StatusCode::BAD_GATEWAY, "failed to write to tunnel").into_response();
-        }
-    }
 
-    // ── Read just the response head, then STREAM the body (no 16 MiB cap) ──
-    const MAX_HEAD: usize = 64 * 1024;
-    let mut head_buf: Vec<u8> = Vec::with_capacity(8 * 1024);
-    let mut tmp = vec![0u8; 64 * 1024];
-    let mut head_bytes = 0;
-    let parsed = loop {
-        if let Some(pos) = find_header_terminator(&head_buf) {
-            let end = pos + 4;
-            head_bytes += end;
-            if head_bytes > MAX_HEAD {
-                break None;
-            }
-            let Some((status, headers, framing)) = parse_response_head(&head_buf[..end]) else {
-                break None;
-            };
-            if status.is_informational() {
-                // Interim responses precede the final response. Protocol upgrades
-                // require a separate bidirectional proxy path.
-                if status == StatusCode::SWITCHING_PROTOCOLS {
+            upload_complete = true;
+            Ok::<(), (StatusCode, &str)>(())
+        };
+        let response = async {
+            const MAX_HEAD: usize = 64 * 1024;
+            let mut head_buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+            let mut tmp = vec![0u8; 64 * 1024];
+            let mut head_bytes = 0;
+            loop {
+                if let Some(pos) = find_header_terminator(&head_buf) {
+                    let end = pos + 4;
+                    head_bytes += end;
+                    if head_bytes > MAX_HEAD {
+                        break None;
+                    }
+                    let Some((status, headers, framing)) = parse_response_head(&head_buf[..end])
+                    else {
+                        break None;
+                    };
+                    if status.is_informational() {
+                        // Interim responses precede the final response. Protocol upgrades
+                        // require a separate bidirectional proxy path.
+                        if status == StatusCode::SWITCHING_PROTOCOLS {
+                            break None;
+                        }
+                        head_buf.drain(..end);
+                        continue;
+                    }
+                    break Some((
+                        status,
+                        headers,
+                        framing,
+                        Bytes::copy_from_slice(&head_buf[end..]),
+                    ));
+                }
+                if head_bytes + head_buf.len() >= MAX_HEAD {
                     break None;
                 }
-                head_buf.drain(..end);
-                continue;
+                match sreader.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => head_buf.extend_from_slice(&tmp[..n]),
+                }
             }
-            break Some((
-                status,
-                headers,
-                framing,
-                Bytes::copy_from_slice(&head_buf[end..]),
-            ));
+        };
+        tokio::pin!(response);
+        tokio::select! {
+            biased;
+            parsed = &mut response => Ok(parsed),
+            result = upload => match result {
+                Ok(()) => Ok(response.await),
+                Err(error) => Err(error),
+            },
         }
-        if head_bytes + head_buf.len() >= MAX_HEAD {
-            break None;
-        }
-        match sreader.read(&mut tmp).await {
-            Ok(0) | Err(_) => break None,
-            Ok(n) => head_buf.extend_from_slice(&tmp[..n]),
+    };
+    let parsed = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            stream_cleanup.close().await;
+            return error.into_response();
         }
     };
     let Some((status, resp_headers, framing, leftover)) = parsed else {
@@ -384,6 +406,15 @@ pub async fn handle_http_proxy(
     });
 
     let mut builder = Response::builder().status(status);
+    if !upload_complete
+        && matches!(
+            request_version,
+            axum::http::Version::HTTP_10 | axum::http::Version::HTTP_11
+        )
+    {
+        // Unread request bytes must not become the next request on this socket.
+        builder = builder.header(axum::http::header::CONNECTION, "close");
+    }
     if let ResponseFraming::Length(length) = framing
         && status != StatusCode::NO_CONTENT
     {
