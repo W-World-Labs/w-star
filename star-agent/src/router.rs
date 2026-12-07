@@ -630,8 +630,11 @@ pub async fn serve_udp_socket(
 
         let peer_socket = socket.clone();
         let peer_sessions = sessions.clone();
+        let peer_mux = mux.clone();
         peers.spawn(async move {
             bridge_udp_peer(peer_socket, peer, stream, rx).await;
+            // UDP has no half-close: idle/error completion releases both sides.
+            let _ = peer_mux.reset_stream(stream_id).await;
             remove_udp_peer_if_current(&peer_sessions, peer, stream_id).await;
         });
 
@@ -677,8 +680,6 @@ async fn bridge_udp_peer(
             _ = &mut idle => break,
         }
     }
-
-    let _ = writer.shutdown().await;
 }
 
 async fn remove_udp_peer_if_current(sessions: &UdpPeerSessions, peer: SocketAddr, stream_id: u32) {
