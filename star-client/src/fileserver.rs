@@ -215,12 +215,12 @@ fn check_basic_auth(header: Option<&str>, password: &str) -> bool {
         return false;
     };
     // Scheme is case-insensitive per RFC 7617; require a single space sep.
-    let Some(b64) = value
-        .strip_prefix("Basic ")
-        .or_else(|| value.strip_prefix("basic "))
-    else {
+    let Some((scheme, b64)) = value.split_once(' ') else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return false;
+    }
     let b64 = b64.trim();
     let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) else {
         return false;
