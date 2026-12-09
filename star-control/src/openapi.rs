@@ -638,9 +638,10 @@ pub async fn handler() -> impl IntoResponse {
             "/v1/control/tunnels/verify": {
                 "post": {
                     "summary": "Verify a client tunnel token (agent admission)",
-                    "description": "Agent auth (enrollment-token bearer). Body {auth_token, subdomain}. Returns {ok:true, wid_sub, subdomain, tunnel_id} when the token matches a tunnel with that subdomain, else {ok:false}.",
+                    "description": "Agent auth: the enrollment-token bearer must belong to the tunnel's bound node_id. Body {auth_token, subdomain}. Returns {ok:true, wid_sub, subdomain, tunnel_id} when the token matches an allowed tunnel with that subdomain, else {ok:false}. A matching tunnel with missing or wrong Agent credentials returns 401.",
                     "responses": {
-                        "200": { "description": "{ok,wid_sub,subdomain,tunnel_id}" }
+                        "200": { "description": "{ok,wid_sub,subdomain,tunnel_id}" },
+                        "401": { "description": "Missing or wrong bound-Agent enrollment token" }
                     }
                 }
             },

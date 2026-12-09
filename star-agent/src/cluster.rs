@@ -24,25 +24,3 @@ pub async fn run_expiry_loop(
         }
     }
 }
-
-/// Future: cluster coordination via Redis or gossip.
-/// Each agent node registers itself, and cross-node forwarding is supported.
-pub struct ClusterCoordinator {
-    pub node_id: String,
-    pub region: String,
-}
-
-impl ClusterCoordinator {
-    pub fn new(node_id: String, region: String) -> Self {
-        Self { node_id, region }
-    }
-
-    pub async fn start(&self) {
-        tracing::info!(
-            "Cluster coordinator started (node={}, region={})",
-            self.node_id,
-            self.region
-        );
-        // Future: register node in Redis, start heartbeat, subscribe to events
-    }
-}

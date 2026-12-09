@@ -202,10 +202,11 @@ async fn register_validates_token_and_appears_in_regions() {
 async fn verify_hits_and_misses() {
     use tower::ServiceExt;
     let (app, db) = star_control::test_support::control_router_and_db_for_tests().await;
+    let (agent_id, agent_token) = online_agent_credentials(&app, &db, "wid_verify_admin").await;
     let u = db.upsert_user("wid_v", None, None, false, 0).await.unwrap();
     db.insert_tunnel(
         u.id,
-        "agentA",
+        &agent_id,
         "myapp",
         "https://myapp.a.example.com",
         "http",
@@ -215,10 +216,23 @@ async fn verify_hits_and_misses() {
     .await
     .unwrap();
 
+    let (_, other_token) = online_agent_credentials(&app, &db, "wid_other_agent_admin").await;
+    for credential in [None, Some("invalid"), Some(other_token.as_str())] {
+        let body = serde_json::json!({"auth_token":"the_tok","subdomain":"myapp"});
+        let request = match credential {
+            Some(token) => json_post_bearer("/v1/control/tunnels/verify", token, body),
+            None => json_post("/v1/control/tunnels/verify", body),
+        };
+        let denied = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(body_json(denied).await["ok"], false);
+    }
+
     let hit = app
         .clone()
-        .oneshot(json_post(
+        .oneshot(json_post_bearer(
             "/v1/control/tunnels/verify",
+            &agent_token,
             serde_json::json!({"auth_token":"the_tok","subdomain":"myapp"}),
         ))
         .await
@@ -230,8 +244,9 @@ async fn verify_hits_and_misses() {
 
     let miss = app
         .clone()
-        .oneshot(json_post(
+        .oneshot(json_post_bearer(
             "/v1/control/tunnels/verify",
+            &agent_token,
             serde_json::json!({"auth_token":"nope","subdomain":"myapp"}),
         ))
         .await
@@ -240,8 +255,9 @@ async fn verify_hits_and_misses() {
 
     // Right token, wrong subdomain → false.
     let wrong_sub = app
-        .oneshot(json_post(
+        .oneshot(json_post_bearer(
             "/v1/control/tunnels/verify",
+            &agent_token,
             serde_json::json!({"auth_token":"the_tok","subdomain":"other"}),
         ))
         .await
@@ -1207,7 +1223,8 @@ async fn moderation_report_screenshot_and_admin_actions_enforce_access() {
     use tower::ServiceExt;
 
     let (app, db) = star_control::test_support::control_router_and_db_for_tests().await;
-    let agent_id = online_agent_named(&app, &db, "wid_review_agent_admin").await;
+    let (agent_id, agent_token) =
+        online_agent_credentials(&app, &db, "wid_review_agent_admin").await;
     let owner = db
         .upsert_user("wid_review_owner", None, None, false, 0)
         .await
@@ -1253,8 +1270,9 @@ async fn moderation_report_screenshot_and_admin_actions_enforce_access() {
     // A report queues review without interrupting service.
     let verify = app
         .clone()
-        .oneshot(json_post(
+        .oneshot(json_post_bearer(
             "/v1/control/tunnels/verify",
+            &agent_token,
             serde_json::json!({"auth_token":"review_token","subdomain":"review-me"}),
         ))
         .await
@@ -1345,8 +1363,9 @@ async fn moderation_report_screenshot_and_admin_actions_enforce_access() {
 
     let denied_verify = app
         .clone()
-        .oneshot(json_post(
+        .oneshot(json_post_bearer(
             "/v1/control/tunnels/verify",
+            &agent_token,
             serde_json::json!({"auth_token":"review_token","subdomain":"review-me"}),
         ))
         .await
@@ -1384,8 +1403,9 @@ async fn moderation_report_screenshot_and_admin_actions_enforce_access() {
         .unwrap();
     assert_eq!(restored.status(), StatusCode::OK);
     let restored_verify = app
-        .oneshot(json_post(
+        .oneshot(json_post_bearer(
             "/v1/control/tunnels/verify",
+            &agent_token,
             serde_json::json!({"auth_token":"review_token","subdomain":"review-me"}),
         ))
         .await
@@ -1408,6 +1428,14 @@ async fn online_agent_named(
     db: &star_control::db::Db,
     admin_wid: &str,
 ) -> String {
+    online_agent_credentials(app, db, admin_wid).await.0
+}
+
+async fn online_agent_credentials(
+    app: &axum::Router,
+    db: &star_control::db::Db,
+    admin_wid: &str,
+) -> (String, String) {
     use tower::ServiceExt;
     let (ajwt, _) = session_for_admin(db, "test-secret", admin_wid, true).await;
     let acookie = Cookie::new(star_control::auth::SESSION_COOKIE, ajwt);
@@ -1444,7 +1472,7 @@ async fn online_agent_named(
         .await
         .unwrap();
     assert_eq!(reg.status(), StatusCode::OK);
-    agent_id
+    (agent_id, token)
 }
 
 #[tokio::test]
@@ -1482,7 +1510,7 @@ async fn temp_tunnel_anonymous_create_returns_tokens() {
 async fn temp_tunnel_verify_works_while_unexpired() {
     use tower::ServiceExt;
     let (app, db) = star_control::test_support::control_router_and_db_for_tests().await;
-    let _agent = online_agent_named(&app, &db, "wid_temp_verify_admin").await;
+    let (_agent, agent_token) = online_agent_credentials(&app, &db, "wid_temp_verify_admin").await;
 
     let created = app
         .clone()
@@ -1495,8 +1523,9 @@ async fn temp_tunnel_verify_works_while_unexpired() {
     let subdomain = cj["tunnel"]["subdomain"].as_str().unwrap().to_string();
 
     let hit = app
-        .oneshot(json_post(
+        .oneshot(json_post_bearer(
             "/v1/control/tunnels/verify",
+            &agent_token,
             serde_json::json!({"auth_token": authtoken, "subdomain": subdomain}),
         ))
         .await
@@ -1606,7 +1635,7 @@ async fn temp_tunnel_claim_binds_to_user_and_lists() {
 async fn temp_tunnel_expired_cannot_claim_or_verify() {
     use tower::ServiceExt;
     let (app, db) = star_control::test_support::control_router_and_db_for_tests().await;
-    let agent_id = online_agent_named(&app, &db, "wid_temp_exp_admin").await;
+    let (agent_id, agent_token) = online_agent_credentials(&app, &db, "wid_temp_exp_admin").await;
 
     // Insert an already-expired temp tunnel directly.
     let past = 1_i64; // far in the past
@@ -1629,8 +1658,9 @@ async fn temp_tunnel_expired_cannot_claim_or_verify() {
     // Verify fails.
     let miss = app
         .clone()
-        .oneshot(json_post(
+        .oneshot(json_post_bearer(
             "/v1/control/tunnels/verify",
+            &agent_token,
             serde_json::json!({"auth_token": "expired_auth", "subdomain": "oldexp"}),
         ))
         .await

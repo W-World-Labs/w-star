@@ -186,8 +186,9 @@ async fn e2e_credential_loop() {
     // ------------------------------------------------------------------
     let verify_resp = app
         .clone()
-        .oneshot(json_post(
+        .oneshot(json_post_bearer(
             "/v1/control/tunnels/verify",
+            &enrollment_token,
             serde_json::json!({
                 "auth_token": auth_token,
                 "subdomain": "myapp"
@@ -203,8 +204,9 @@ async fn e2e_credential_loop() {
     // Wrong subdomain must reject.
     let verify_bad_resp = app
         .clone()
-        .oneshot(json_post(
+        .oneshot(json_post_bearer(
             "/v1/control/tunnels/verify",
+            &enrollment_token,
             serde_json::json!({
                 "auth_token": auth_token,
                 "subdomain": "wrong"

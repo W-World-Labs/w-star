@@ -521,11 +521,21 @@ pub struct VerifyRequest {
 /// POST /v1/control/tunnels/verify — agent verifies a client tunnel token.
 pub async fn handle_verify(
     State(st): State<WebState>,
+    headers: HeaderMap,
     Json(body): Json<VerifyRequest>,
 ) -> impl IntoResponse {
     let now = crate::auth::now_secs_pub();
     match st.db.find_tunnel_by_token(&body.auth_token).await {
         Ok(Some(t)) if t.subdomain == body.subdomain => {
+            // A tunnel credential does not authorize another Agent to host it.
+            // Use the durable binding, just as heartbeat and audit ingestion do.
+            if !agent_token_ok(&st, &t.node_id, &headers).await {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({"ok": false, "error": "unauthorized"})),
+                )
+                    .into_response();
+            }
             // Guest temporary tunnels must not admit clients after expiry.
             if t.is_expired(now) {
                 let _ = st.db.delete_expired_temp_tunnels(now).await;
