@@ -28,6 +28,7 @@ pub struct VerifyResp {
     pub subdomain: Option<String>,
     pub tunnel_id: Option<i64>,
     pub review_status: Option<String>,
+    pub lease: Option<star_proto::TunnelLease>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -124,6 +125,8 @@ impl ControlClient {
         &self,
         auth_token: &str,
         subdomain: &str,
+        session_id: &str,
+        protocol: star_proto::message::TunnelProtocol,
         traceparent: Option<&str>,
     ) -> Result<VerifyResp, ()> {
         let mut request = self
@@ -133,6 +136,8 @@ impl ControlClient {
             .json(&serde_json::json!({
                 "auth_token": auth_token,
                 "subdomain": subdomain,
+                "session_id": session_id,
+                "protocol": protocol,
             }));
         if let Some(value) = traceparent {
             request = request.header("traceparent", value);
@@ -142,6 +147,38 @@ impl ControlClient {
             return Err(());
         }
         response.json::<VerifyResp>().await.map_err(|_| ())
+    }
+
+    pub async fn lease(
+        &self,
+        lease: &star_proto::TunnelLease,
+        action: &str,
+    ) -> Result<star_proto::TunnelLease, ()> {
+        let response = self
+            .http
+            .post(self.url("control/tunnels/lease"))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({"lease": lease, "action": action}))
+            .send()
+            .await
+            .map_err(|_| ())?;
+        if !response.status().is_success() {
+            return Err(());
+        }
+        let updated = response
+            .json::<star_proto::TunnelLease>()
+            .await
+            .map_err(|_| ())?;
+        if updated.tunnel_id != lease.tunnel_id
+            || updated.generation != lease.generation
+            || updated.session_id != lease.session_id
+            || updated.authority_epoch != lease.authority_epoch
+            || updated.node_id != lease.node_id
+            || updated.ttl_secs > 60
+        {
+            return Err(());
+        }
+        Ok(updated)
     }
 }
 

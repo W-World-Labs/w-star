@@ -386,16 +386,19 @@
     },
     "/v1/control/tunnels/verify": {
       "post": {
-        "description": "Agent auth: the enrollment-token bearer must belong to the tunnel's bound node_id. Body {auth_token, subdomain}. Returns {ok:true, wid_sub, subdomain, tunnel_id} when the token matches an allowed tunnel with that subdomain, else {ok:false}. A matching tunnel with missing or wrong Agent credentials returns 401.",
+        "summary": "Verify a client tunnel token (agent admission)",
+        "description": "Agent bearer must match the bound node. Body {auth_token, subdomain, protocol, session_id(UUID)} acquires an idempotent pending lease. Response adds lease {tunnel_id,generation,session_id,authority_epoch,node_id,ttl_secs}. TTL is at most 60 seconds; Agents subtract elapsed request time and a 5-second safety margin using a monotonic clock. Omitting session_id is legacy verification, rejected after a tunnel first acquires a lease. Conflicts/restart holdoff return 409; denied credentials return ok:false; wrong Agent returns 401.",
         "responses": {
           "200": {
             "description": "{ok,wid_sub,subdomain,tunnel_id}"
           },
           "401": {
             "description": "Missing or wrong bound-Agent enrollment token"
+          },
+          "409": {
+            "description": "Stale session, lease required, or control restart holdoff"
           }
-        },
-        "summary": "Verify a client tunnel token (agent admission)"
+        }
       }
     },
     "/v1/health": {
@@ -1279,6 +1282,23 @@
           }
         },
         "summary": "WebSocket tunnel endpoint (served by the agent, not the control plane)"
+      }
+    },
+    "/v1/control/tunnels/lease": {
+      "post": {
+        "summary": "Conditionally activate, renew or release a tunnel session",
+        "description": "Agent bearer matching lease.node_id. Body {lease:{tunnel_id,generation,session_id,authority_epoch,node_id,ttl_secs}, action:ready|renew|release}. The identity must be the latest unexpired session. Renew requires ready state; ready and renew recheck tunnel permissions. Release preserves the durable tunnel and credentials. Successful response is the same identity with bounded remaining TTL. A stale/expired/released identity or prior authority epoch returns 409 and never changes a replacement. Control restart waits the full maximum lease TTL before reacquiring an earlier epoch.",
+        "responses": {
+          "200": {
+            "description": "Updated lease identity"
+          },
+          "401": {
+            "description": "Wrong Agent bearer"
+          },
+          "409": {
+            "description": "Stale, expired or revoked session"
+          }
+        }
       }
     }
   },

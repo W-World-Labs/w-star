@@ -265,6 +265,16 @@ impl Db {
                 expires_at INTEGER NOT NULL,
                 consumed_at INTEGER
             );
+            CREATE TABLE IF NOT EXISTS tunnel_sessions (
+                tunnel_id INTEGER NOT NULL,
+                generation INTEGER NOT NULL,
+                session_id TEXT NOT NULL UNIQUE,
+                authority_epoch TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('pending', 'ready', 'released')),
+                PRIMARY KEY(tunnel_id, generation)
+            );
             CREATE INDEX IF NOT EXISTS idx_tunnel_setups_owner_expiry
                 ON tunnel_setups (owner_user_id, expires_at);
             CREATE TABLE IF NOT EXISTS tunnel_audit_log (

@@ -110,6 +110,10 @@ pub fn control_router(state: WebState) -> Router {
         .route(
             "/v1/control/tunnels/verify",
             post(crate::agents::handle_verify),
+        )
+        .route(
+            "/v1/control/tunnels/lease",
+            post(crate::agents::handle_lease),
         );
 
     public.merge(private).with_state(state)

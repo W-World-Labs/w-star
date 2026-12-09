@@ -113,6 +113,13 @@ pub async fn run_tunnel_with_options(
             }
             Ok(Ok(ControlMessage::Error { code, message })) => {
                 mux.shutdown().await;
+                if code == 4004 {
+                    let retry_delay =
+                        w_util::backoff::backoff_delay(base_delay, attempt, max_delay);
+                    attempt = attempt.saturating_add(1);
+                    tokio::time::sleep(retry_delay).await;
+                    continue;
+                }
                 anyhow::bail!("server rejected tunnel: [{code}] {message}");
             }
             _ => {

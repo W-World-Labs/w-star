@@ -266,6 +266,249 @@ async fn verify_hits_and_misses() {
 }
 
 #[tokio::test]
+async fn lease_generations_fence_stale_cleanup_and_cannot_resurrect() {
+    let (app, db) = star_control::test_support::control_router_and_db_for_tests().await;
+    let (agent_id, agent_token) = online_agent_credentials(&app, &db, "wid_lease_admin").await;
+    let user = db
+        .upsert_user("wid_lease", None, None, false, 0)
+        .await
+        .unwrap();
+    db.insert_tunnel(
+        user.id,
+        &agent_id,
+        "lease",
+        "https://lease.a.example.com",
+        "http",
+        "lease-token",
+        1,
+    )
+    .await
+    .unwrap();
+    let acquire = |session: &str| {
+        json_post_bearer(
+            "/v1/control/tunnels/verify",
+            &agent_token,
+            serde_json::json!({"auth_token":"lease-token", "subdomain":"lease", "protocol":"http", "session_id":session}),
+        )
+    };
+    let first_session = uuid::Uuid::new_v4().to_string();
+    let second_session = uuid::Uuid::new_v4().to_string();
+    let (first, second) = tokio::join!(
+        app.clone().oneshot(acquire(&first_session)),
+        app.clone().oneshot(acquire(&second_session))
+    );
+    let first = body_json(first.unwrap()).await["lease"].clone();
+    let second = body_json(second.unwrap()).await["lease"].clone();
+    let (old, current) = if first["generation"].as_i64() < second["generation"].as_i64() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(old["generation"], 1);
+    assert_eq!(current["generation"], 2);
+    let transition = |lease: &serde_json::Value, action: &str| {
+        json_post_bearer(
+            "/v1/control/tunnels/lease",
+            &agent_token,
+            serde_json::json!({"lease":lease,"action":action}),
+        )
+    };
+    for action in ["ready", "renew", "release"] {
+        assert_eq!(
+            app.clone()
+                .oneshot(transition(&old, action))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+    // Renew cannot publish an unprepared session.
+    assert_eq!(
+        app.clone()
+            .oneshot(transition(&current, "renew"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(transition(&current, "ready"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let retry = body_json(
+        app.clone()
+            .oneshot(acquire(current["session_id"].as_str().unwrap()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(retry["lease"]["generation"], current["generation"]);
+    assert_eq!(
+        app.clone()
+            .oneshot(acquire(old["session_id"].as_str().unwrap()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(transition(&current, "renew"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let mut forged = current.clone();
+    forged["session_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+    assert_eq!(
+        app.clone()
+            .oneshot(transition(&forged, "release"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(transition(&current, "release"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(
+        db.find_tunnel_by_token("lease-token")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let (other_id, other_token) =
+        online_agent_credentials(&app, &db, "wid_lease_other_admin").await;
+    sqlx::query("UPDATE tunnels SET node_id = ? WHERE auth_token = 'lease-token'")
+        .bind(&other_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // Latest generation was released, but an older grant may still be alive.
+    let other = app.clone().oneshot(json_post_bearer("/v1/control/tunnels/verify", &other_token,
+        serde_json::json!({"auth_token":"lease-token","subdomain":"lease","protocol":"http","session_id":uuid::Uuid::new_v4().to_string()})))
+        .await.unwrap();
+    assert_eq!(other.status(), StatusCode::CONFLICT);
+    sqlx::query("UPDATE tunnels SET node_id = ? WHERE auth_token = 'lease-token'")
+        .bind(&agent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for action in ["ready", "renew", "release"] {
+        assert_eq!(
+            app.clone()
+                .oneshot(transition(&current, action))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(
+        app.clone()
+            .oneshot(acquire(current["session_id"].as_str().unwrap()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    // A managed tunnel never falls back to an old Agent's unleased verify.
+    assert_eq!(
+        app.clone()
+            .oneshot(json_post_bearer(
+                "/v1/control/tunnels/verify",
+                &agent_token,
+                serde_json::json!({"auth_token":"lease-token","subdomain":"lease"})
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let next = body_json(
+        app.clone()
+            .oneshot(acquire(&uuid::Uuid::new_v4().to_string()))
+            .await
+            .unwrap(),
+    )
+    .await["lease"]
+        .clone();
+    assert_eq!(next["generation"], 3);
+    sqlx::query("UPDATE tunnel_sessions SET expires_at = 0 WHERE generation = 3")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for action in ["ready", "renew"] {
+        assert_eq!(
+            app.clone()
+                .oneshot(transition(&next, action))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+    let next = body_json(
+        app.clone()
+            .oneshot(acquire(&uuid::Uuid::new_v4().to_string()))
+            .await
+            .unwrap(),
+    )
+    .await["lease"]
+        .clone();
+    sqlx::query("UPDATE tunnels SET review_status = 'suspended' WHERE auth_token = 'lease-token'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.clone()
+            .oneshot(transition(&next, "ready"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    sqlx::query("UPDATE tunnels SET review_status = 'approved' WHERE auth_token = 'lease-token'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let restarted = star_control::control_router(star_control::WebState {
+        cp: std::sync::Arc::new(star_control::agents::ControlPlane::new(None)),
+        db: db.clone(),
+        config: std::sync::Arc::new(star_control::config::ServerConfig::from_env()),
+        wid_cache: std::sync::Arc::new(star_control::widauth::TokenCache::new()),
+    });
+    assert_eq!(
+        restarted
+            .clone()
+            .oneshot(transition(&next, "ready"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        restarted
+            .oneshot(acquire(&uuid::Uuid::new_v4().to_string()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
 async fn heartbeat_touches_tunnel_last_seen() {
     use tower::ServiceExt;
     let (app, db) = star_control::test_support::control_router_and_db_for_tests().await;

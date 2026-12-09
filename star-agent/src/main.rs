@@ -41,6 +41,31 @@ pub struct AppState {
     pub telemetry: star_telemetry::Telemetry,
 }
 
+/// All post-admission exits (including cancellation and failed binding) fence
+/// locally before attempting the same conditional control-plane release.
+struct LeaseCleanup {
+    control: Arc<ControlClient>,
+    registry: Arc<AgentRegistry>,
+    mux: Arc<Multiplexer>,
+    lease: star_proto::TunnelLease,
+}
+
+impl Drop for LeaseCleanup {
+    fn drop(&mut self) {
+        self.mux.request_shutdown();
+        self.registry.remove(&self.lease.session_id);
+        let control = self.control.clone();
+        let lease = self.lease.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ =
+                    tokio::time::timeout(CONTROL_REQUEST_TIMEOUT, control.lease(&lease, "release"))
+                        .await;
+            });
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // Control/W-Domain HTTPS clients use Reqwest's `rustls-no-provider` mode.
@@ -766,8 +791,10 @@ async fn handle_tunnel_session(
 
     let authority_enabled =
         state.config.authority_url.is_some() && state.config.authority_bearer_token.is_some();
+    let lease_request_started = std::time::Instant::now();
+    let session_id = uuid::Uuid::new_v4().to_string();
 
-    let (approved_subdomain_str, wid_sub, control_tunnel_id) = if authority_enabled {
+    let (approved_subdomain_str, wid_sub, control_tunnel_id, lease) = if authority_enabled {
         let authority_operation = state
             .telemetry
             .operation("agent.subdomain_authorize", traceparent);
@@ -785,7 +812,7 @@ async fn handle_tunnel_session(
         {
             Ok(Ok(authorized)) => {
                 authority_operation.finish("ok", serde_json::json!({"outcome": "allowed"}));
-                (authorized.subdomain, authorized.owner, None)
+                (authorized.subdomain, authorized.owner, None, None)
             }
             Ok(Err(authority::AuthorityError::Denied(_))) => {
                 authority_operation.finish("rejected", serde_json::json!({"outcome": "denied"}));
@@ -830,6 +857,8 @@ async fn handle_tunnel_session(
                         ctl.verify(
                             &token,
                             requested_subdomain.as_deref().unwrap_or(""),
+                            &session_id,
+                            protocol,
                             verify_traceparent.as_deref(),
                         ),
                     )
@@ -862,6 +891,11 @@ async fn handle_tunnel_session(
             }
         };
 
+        if !static_ok && verify_resp.is_none() {
+            reject_tunnel(&mux, 4004, "tunnel control temporarily unavailable").await;
+            return "error";
+        }
+
         let approved = match admit(
             verify_resp.as_ref(),
             requested_subdomain.as_deref(),
@@ -875,8 +909,40 @@ async fn handle_tunnel_session(
         };
         let owner = verify_resp.as_ref().and_then(|v| v.wid_sub.clone());
         let control_tunnel_id = verify_resp.as_ref().and_then(|v| v.tunnel_id);
-        (approved, owner, control_tunnel_id)
+        let lease = verify_resp.as_ref().and_then(|v| v.lease.clone());
+        if !static_ok
+            && !lease.as_ref().is_some_and(|lease| {
+                Some(lease.tunnel_id) == control_tunnel_id
+                    && lease.session_id == session_id
+                    && lease.node_id == state.config.agent_id
+                    && lease.generation > 0
+                    && lease.ttl_secs <= 60
+            })
+        {
+            reject_tunnel(&mux, 4004, "lease-capable control required").await;
+            return "error";
+        }
+        (approved, owner, control_tunnel_id, lease)
     };
+
+    let _lease_cleanup = state
+        .control
+        .as_ref()
+        .zip(lease.as_ref())
+        .map(|(control, lease)| LeaseCleanup {
+            control: control.clone(),
+            registry: state.registry.clone(),
+            mux: mux.clone(),
+            lease: lease.clone(),
+        });
+    if let Some(lease) = &lease
+        && !mux.set_lease_deadline(
+            lease_request_started
+                + std::time::Duration::from_secs(lease.ttl_secs.saturating_sub(5)),
+        )
+    {
+        return "timeout";
+    }
 
     let approved_subdomain = if approved_subdomain_str.is_empty() {
         None
@@ -894,16 +960,24 @@ async fn handle_tunnel_session(
         approved_subdomain,
         wid_sub,
         control_tunnel_id,
+        lease,
     ) {
         Ok(info) => info,
         Err(error) => {
             tracing::warn!(%error, "tunnel registration failed");
-            reject_tunnel(&mux, 5001, "tunnel registration failed").await;
+            let code = if matches!(error, registry::RegistryError::StaleLease) {
+                4004
+            } else {
+                5001
+            };
+            reject_tunnel(&mux, code, "tunnel registration failed").await;
             return "error";
         }
     };
 
-    let outcome = run_registered_tunnel(mux, state.clone(), &info).await;
+    let outcome = run_registered_tunnel(mux.clone(), state.clone(), &info).await;
+    // Fence all existing stream handles before telling control the lease is free.
+    mux.request_shutdown();
     state.registry.remove(&info.tunnel_id);
     if authority_enabled && !info.is_superseded() {
         let release_operation = state
@@ -978,6 +1052,23 @@ async fn run_registered_tunnel(
         }
     };
 
+    if let (Some(ctl), Some(lease)) = (&state.control, &info.lease) {
+        let started = std::time::Instant::now();
+        let ready = tokio::time::timeout(CONTROL_REQUEST_TIMEOUT, ctl.lease(lease, "ready")).await;
+        if !matches!(ready, Ok(Ok(ref updated)) if mux.set_lease_deadline(started + std::time::Duration::from_secs(updated.ttl_secs.saturating_sub(5))))
+        {
+            reject_tunnel(&mux, 4004, "tunnel lease no longer active").await;
+            return "rejected";
+        }
+        if !state.registry.mark_ready(&info.tunnel_id) {
+            return "rejected";
+        }
+    }
+    let renewal_period = std::time::Duration::from_secs(15);
+    let mut renewal =
+        tokio::time::interval_at(tokio::time::Instant::now() + renewal_period, renewal_period);
+    renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     tracing::info!("Tunnel registered");
     let outcome = if mux
         .send_control(ControlMessage::Assigned {
@@ -993,6 +1084,17 @@ async fn run_registered_tunnel(
         loop {
             let message = tokio::select! {
                 message = mux.recv_control() => message,
+                _ = renewal.tick(), if info.lease.is_some() => {
+                    if let (Some(ctl), Some(lease)) = (&state.control, &info.lease) {
+                        let started = std::time::Instant::now();
+                        if let Ok(Ok(updated)) = tokio::time::timeout(CONTROL_REQUEST_TIMEOUT, ctl.lease(lease, "renew")).await
+                            && !mux.set_lease_deadline(started + std::time::Duration::from_secs(updated.ttl_secs.saturating_sub(5)))
+                        {
+                            break "expired";
+                        }
+                    }
+                    continue;
+                }
                 result = async {
                     match listener.as_mut() {
                         Some(task) => task.await,
@@ -1093,6 +1195,7 @@ mod tests {
             subdomain: Some(subdomain.to_string()),
             tunnel_id: None,
             review_status: Some("approved".to_string()),
+            lease: None,
         }
     }
     fn fail_verify() -> VerifyResp {
@@ -1102,6 +1205,7 @@ mod tests {
             subdomain: None,
             tunnel_id: None,
             review_status: Some("suspended".to_string()),
+            lease: None,
         }
     }
 

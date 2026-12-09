@@ -25,6 +25,8 @@ pub struct TunnelInfo {
     pub wid_sub: Option<String>,
     /// Durable control-plane tunnel id used for moderation revocation.
     pub control_tunnel_id: Option<i64>,
+    pub lease: Option<star_proto::TunnelLease>,
+    ready: Arc<AtomicBool>,
     // Shared with the session so its cleanup cannot release a replacement claim.
     superseded: Arc<AtomicBool>,
 }
@@ -54,6 +56,7 @@ struct Routes {
     suspended_subdomains: HashSet<String>,
     port_index: HashMap<u16, String>,
     next_port: u16,
+    lease_generations: HashMap<i64, (String, i64)>,
 }
 
 impl Routes {
@@ -78,6 +81,7 @@ impl AgentRegistry {
                 suspended_subdomains: HashSet::new(),
                 port_index: HashMap::new(),
                 next_port: port_range_start,
+                lease_generations: HashMap::new(),
             }),
             port_range_start,
             port_range_end,
@@ -103,6 +107,7 @@ impl AgentRegistry {
             requested_subdomain,
             wid_sub,
             None,
+            None,
         )
     }
 
@@ -116,10 +121,29 @@ impl AgentRegistry {
         requested_subdomain: Option<String>,
         wid_sub: Option<String>,
         control_tunnel_id: Option<i64>,
+        lease: Option<star_proto::TunnelLease>,
     ) -> Result<TunnelInfo, RegistryError> {
-        let tunnel_id = uuid::Uuid::new_v4().to_string();
+        let tunnel_id = lease
+            .as_ref()
+            .map(|lease| lease.session_id.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         let mut routes = self.routes.write().unwrap();
+        if let Some(lease) = &lease {
+            if routes
+                .lease_generations
+                .get(&lease.tunnel_id)
+                .is_some_and(|(epoch, generation)| {
+                    epoch == &lease.authority_epoch && *generation >= lease.generation
+                })
+            {
+                return Err(RegistryError::StaleLease);
+            }
+            routes.lease_generations.insert(
+                lease.tunnel_id,
+                (lease.authority_epoch.clone(), lease.generation),
+            );
+        }
         let (public_url, subdomain, assigned_port) = match protocol {
             TunnelProtocol::Http => {
                 // Takeover semantics: a control-verified, token-BOUND subdomain is
@@ -135,6 +159,18 @@ impl AgentRegistry {
                 let sub = match requested_subdomain.filter(|s| !s.is_empty()) {
                     Some(sub) => {
                         let sub = sub.to_ascii_lowercase();
+                        if let Some(old) = routes
+                            .subdomain_index
+                            .get(&sub)
+                            .and_then(|id| routes.tunnels.get(id))
+                            && old.info.lease.as_ref().is_some_and(|old_lease| {
+                                lease.as_ref().is_none_or(|new_lease| {
+                                    new_lease.tunnel_id != old_lease.tunnel_id
+                                })
+                            })
+                        {
+                            return Err(RegistryError::SubdomainTaken(sub));
+                        }
                         if let Some(old_id) = routes.subdomain_index.get(&sub).cloned()
                             && let Some(old) = routes.remove(&old_id)
                         {
@@ -169,6 +205,8 @@ impl AgentRegistry {
             link_stats: None,
             wid_sub,
             control_tunnel_id,
+            ready: Arc::new(AtomicBool::new(lease.is_none())),
+            lease,
             superseded: Arc::new(AtomicBool::new(false)),
         };
 
@@ -194,7 +232,24 @@ impl AgentRegistry {
     pub fn lookup_by_subdomain(&self, subdomain: &str) -> Option<Arc<Multiplexer>> {
         let routes = self.routes.read().unwrap();
         let tunnel_id = routes.subdomain_index.get(subdomain)?;
-        Some(routes.tunnels.get(tunnel_id)?.mux.clone())
+        Self::ready_mux(routes.tunnels.get(tunnel_id)?)
+    }
+
+    fn ready_mux(entry: &TunnelEntry) -> Option<Arc<Multiplexer>> {
+        entry
+            .info
+            .ready
+            .load(Ordering::Acquire)
+            .then(|| entry.mux.clone())
+    }
+
+    pub fn mark_ready(&self, tunnel_id: &str) -> bool {
+        let routes = self.routes.read().unwrap();
+        let Some(entry) = routes.tunnels.get(tunnel_id) else {
+            return false;
+        };
+        entry.info.ready.store(true, Ordering::Release);
+        true
     }
 
     pub fn is_suspended_subdomain(&self, subdomain: &str) -> bool {
@@ -219,12 +274,12 @@ impl AgentRegistry {
     pub fn lookup_by_port(&self, port: u16) -> Option<Arc<Multiplexer>> {
         let routes = self.routes.read().unwrap();
         let tunnel_id = routes.port_index.get(&port)?;
-        Some(routes.tunnels.get(tunnel_id)?.mux.clone())
+        Self::ready_mux(routes.tunnels.get(tunnel_id)?)
     }
 
     pub fn lookup_by_id(&self, tunnel_id: &str) -> Option<Arc<Multiplexer>> {
         let routes = self.routes.read().unwrap();
-        Some(routes.tunnels.get(tunnel_id)?.mux.clone())
+        Self::ready_mux(routes.tunnels.get(tunnel_id)?)
     }
 
     pub fn update_heartbeat(
@@ -385,6 +440,8 @@ fn protocol_str(protocol: TunnelProtocol) -> &'static str {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
+    #[error("stale tunnel lease")]
+    StaleLease,
     #[error("invalid public port range [{start}, {end}); require 1 <= start < end")]
     InvalidPortRange { start: u16, end: u16 },
 
@@ -428,6 +485,62 @@ mod tests {
         // we never drive traffic through it in these registry-level tests.
         let (a, _b) = star_tunnel::transport::memory::pair(16);
         Arc::new(Multiplexer::client(a))
+    }
+
+    #[tokio::test]
+    async fn lease_registration_rejects_late_generation_and_unleased_takeover() {
+        let reg = make_registry();
+        let lease = star_proto::TunnelLease {
+            tunnel_id: 9,
+            generation: 2,
+            session_id: "current".into(),
+            authority_epoch: "epoch".into(),
+            node_id: "node".into(),
+            ttl_secs: 60,
+        };
+        let current = reg
+            .register_with_control_id(
+                dummy_mux(),
+                "token".into(),
+                TunnelProtocol::Http,
+                None,
+                Some("leased".into()),
+                None,
+                Some(9),
+                Some(lease.clone()),
+            )
+            .unwrap();
+        assert!(reg.lookup_by_subdomain("leased").is_none());
+        assert!(reg.mark_ready(&current.tunnel_id));
+        assert!(reg.lookup_by_subdomain("leased").is_some());
+        let mut stale = lease;
+        stale.generation = 1;
+        assert!(matches!(
+            reg.register_with_control_id(
+                dummy_mux(),
+                "token".into(),
+                TunnelProtocol::Http,
+                None,
+                Some("leased".into()),
+                None,
+                Some(9),
+                Some(stale)
+            ),
+            Err(RegistryError::StaleLease)
+        ));
+        assert!(
+            reg.register(
+                dummy_mux(),
+                "debug".into(),
+                TunnelProtocol::Http,
+                None,
+                Some("leased".into()),
+                None
+            )
+            .is_err()
+        );
+        assert!(!current.is_superseded());
+        assert!(reg.lookup_by_id(&current.tunnel_id).is_some());
     }
 
     #[tokio::test]
@@ -610,6 +723,7 @@ mod tests {
                 Some("blocked".to_string()),
                 Some("wid_owner".to_string()),
                 Some(42),
+                None,
             )
             .unwrap();
         assert_eq!(reg.active_control_tunnel_ids(), vec![42]);

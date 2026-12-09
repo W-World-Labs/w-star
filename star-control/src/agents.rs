@@ -68,6 +68,11 @@ pub struct PendingMachineConnect {
 
 /// Control plane state: registry of online agents + P2P signaling hub + machine wakeups.
 pub struct ControlPlane {
+    /// Single-writer lease transitions; SQLite still guards every identity update.
+    lease_lock: tokio::sync::Mutex<()>,
+    lease_epoch: String,
+    lease_started: Instant,
+    lease_wall_start: i64,
     agents: DashMap<String, AgentNode>,
     /// Optional debug bearer accepted on agent endpoints when set (legacy/offline).
     auth_token: Option<String>,
@@ -80,6 +85,10 @@ pub struct ControlPlane {
 impl ControlPlane {
     pub fn new(auth_token: Option<String>) -> Self {
         Self {
+            lease_lock: tokio::sync::Mutex::new(()),
+            lease_epoch: uuid::Uuid::new_v4().to_string(),
+            lease_started: Instant::now(),
+            lease_wall_start: crate::auth::now_secs_pub(),
             agents: DashMap::new(),
             auth_token,
             p2p: crate::p2p::P2pSignalingHub::new(),
@@ -516,6 +525,8 @@ pub async fn handle_heartbeat_agent(
 pub struct VerifyRequest {
     pub auth_token: String,
     pub subdomain: String,
+    pub session_id: Option<String>,
+    pub protocol: Option<String>,
 }
 
 /// POST /v1/control/tunnels/verify — agent verifies a client tunnel token.
@@ -549,6 +560,44 @@ pub async fn handle_verify(
                 }))
                 .into_response();
             }
+            let lease = if let Some(session_id) = body.session_id {
+                if body.protocol.as_deref() != Some(t.protocol.as_str())
+                    || uuid::Uuid::parse_str(&session_id).is_err()
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"ok": false})),
+                    )
+                        .into_response();
+                }
+                match acquire_lease(&st, &t, &session_id).await {
+                    Ok(Some(lease)) => Some(lease),
+                    Ok(None) => {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(serde_json::json!({"ok": false, "error": "lease_conflict"})),
+                        )
+                            .into_response();
+                    }
+                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                }
+            } else {
+                // Once a tunnel uses leases, an old Agent cannot bypass fencing.
+                let managed = sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM tunnel_sessions WHERE tunnel_id = ?",
+                )
+                .bind(t.id)
+                .fetch_one(&st.db.pool)
+                .await;
+                if !matches!(managed, Ok(0)) {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"ok": false, "error": "lease_required"})),
+                    )
+                        .into_response();
+                }
+                None
+            };
             let wid_sub = st.db.tunnel_owner_wid_sub(t.id).await.ok().flatten();
             Json(serde_json::json!({
                 "ok": true,
@@ -556,10 +605,171 @@ pub async fn handle_verify(
                 "subdomain": t.subdomain,
                 "tunnel_id": t.id,
                 "review_status": t.review_status,
+                "lease": lease,
             }))
             .into_response()
         }
         _ => Json(serde_json::json!({ "ok": false })).into_response(),
+    }
+}
+
+const LEASE_TTL_SECS: u64 = 60;
+
+#[derive(sqlx::FromRow)]
+struct LeaseRow {
+    tunnel_id: i64,
+    generation: i64,
+    session_id: String,
+    authority_epoch: String,
+    node_id: String,
+    expires_at: i64,
+    state: String,
+}
+
+impl LeaseRow {
+    fn identity(&self, now: i64) -> star_proto::TunnelLease {
+        star_proto::TunnelLease {
+            tunnel_id: self.tunnel_id,
+            generation: self.generation,
+            session_id: self.session_id.clone(),
+            authority_epoch: self.authority_epoch.clone(),
+            node_id: self.node_id.clone(),
+            ttl_secs: self.expires_at.saturating_sub(now).max(0) as u64,
+        }
+    }
+}
+
+impl ControlPlane {
+    // Persistent timestamps advance from a monotonic clock within this process.
+    fn lease_now(&self) -> i64 {
+        self.lease_wall_start
+            .saturating_add(self.lease_started.elapsed().as_secs() as i64)
+    }
+}
+
+async fn acquire_lease(
+    st: &WebState,
+    tunnel: &crate::db::Tunnel,
+    session_id: &str,
+) -> Result<Option<star_proto::TunnelLease>, sqlx::Error> {
+    let _guard = st.cp.lease_lock.lock().await;
+    let now = st.cp.lease_now();
+    let mut tx = st.db.pool.begin().await?;
+    let latest = sqlx::query_as::<_, LeaseRow>(
+        "SELECT * FROM tunnel_sessions WHERE tunnel_id = ? ORDER BY generation DESC LIMIT 1",
+    )
+    .bind(tunnel.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(previous) = &latest {
+        if previous.session_id == session_id {
+            return Ok((previous.authority_epoch == st.cp.lease_epoch
+                && previous.node_id == tunnel.node_id
+                && previous.state != "released"
+                && previous.expires_at > now)
+                .then(|| previous.identity(now)));
+        }
+        // A process restart never trusts wall-clock expiry of an earlier epoch.
+        if previous.authority_epoch != st.cp.lease_epoch
+            && st.cp.lease_started.elapsed().as_secs() < LEASE_TTL_SECS
+        {
+            return Ok(None);
+        }
+    }
+    // A newer pending session may have failed before fencing an older local
+    // connection. Cross-node admission must account for EVERY outstanding grant,
+    // not merely the most recently created/released row.
+    let other_grants: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tunnel_sessions WHERE tunnel_id = ? AND authority_epoch = ?
+         AND node_id != ? AND state != 'released' AND expires_at > ?",
+    )
+    .bind(tunnel.id)
+    .bind(&st.cp.lease_epoch)
+    .bind(&tunnel.node_id)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    if other_grants != 0 {
+        return Ok(None);
+    }
+    let generation = latest
+        .as_ref()
+        .map_or(Some(1), |row| row.generation.checked_add(1));
+    let Some(generation) = generation else {
+        return Ok(None);
+    };
+    let expires = (now + LEASE_TTL_SECS as i64).min(tunnel.expires_at.unwrap_or(i64::MAX));
+    let inserted = sqlx::query(
+        "INSERT INTO tunnel_sessions (tunnel_id, generation, session_id, authority_epoch, node_id, expires_at, state)
+         SELECT id, ?, ?, ?, node_id, ?, 'pending' FROM tunnels
+         WHERE id = ? AND node_id = ? AND auth_token = ?
+           AND review_status IN ('approved', 'unreviewed', 'manual_review', 'active')
+           AND (is_temporary = 0 OR expires_at > ?)
+         ON CONFLICT DO NOTHING",
+    ).bind(generation).bind(session_id).bind(&st.cp.lease_epoch).bind(expires)
+        .bind(tunnel.id).bind(&tunnel.node_id).bind(&tunnel.auth_token).bind(now)
+        .execute(&mut *tx).await?.rows_affected();
+    tx.commit().await?;
+    Ok((inserted == 1).then(|| star_proto::TunnelLease {
+        tunnel_id: tunnel.id,
+        generation,
+        session_id: session_id.to_owned(),
+        authority_epoch: st.cp.lease_epoch.clone(),
+        node_id: tunnel.node_id.clone(),
+        ttl_secs: expires.saturating_sub(now).max(0) as u64,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseAction {
+    Ready,
+    Renew,
+    Release,
+}
+
+#[derive(Deserialize)]
+pub struct LeaseRequest {
+    pub lease: star_proto::TunnelLease,
+    pub action: LeaseAction,
+}
+
+/// Conditional lifecycle update. Stale cleanup cannot touch a replacement session.
+pub async fn handle_lease(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<LeaseRequest>,
+) -> axum::response::Response {
+    let lease = &body.lease;
+    if !agent_token_ok(&st, &lease.node_id, &headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let _guard = st.cp.lease_lock.lock().await;
+    if lease.authority_epoch != st.cp.lease_epoch {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let now = st.cp.lease_now();
+    let release = matches!(body.action, LeaseAction::Release);
+    let state = if release { "released" } else { "ready" };
+    let result = sqlx::query_as::<_, LeaseRow>(
+        "UPDATE tunnel_sessions SET state = ?, expires_at = CASE WHEN ? THEN ? ELSE MIN(?,
+           COALESCE((SELECT expires_at FROM tunnels WHERE id = tunnel_sessions.tunnel_id), ?)) END
+         WHERE tunnel_id = ? AND generation = ? AND session_id = ? AND authority_epoch = ? AND node_id = ?
+           AND generation = (SELECT MAX(generation) FROM tunnel_sessions WHERE tunnel_id = ?)
+           AND state != 'released' AND expires_at > ?
+           AND (? OR state = 'ready' OR ?)
+           AND (? OR EXISTS (SELECT 1 FROM tunnels WHERE id = tunnel_sessions.tunnel_id
+              AND node_id = tunnel_sessions.node_id AND review_status IN ('approved','unreviewed','manual_review','active')
+              AND (is_temporary = 0 OR expires_at > ?)))
+         RETURNING *",
+    ).bind(state).bind(release).bind(now).bind(now + LEASE_TTL_SECS as i64).bind(now + LEASE_TTL_SECS as i64)
+        .bind(lease.tunnel_id).bind(lease.generation).bind(&lease.session_id).bind(&lease.authority_epoch).bind(&lease.node_id)
+        .bind(lease.tunnel_id).bind(now).bind(release).bind(matches!(body.action, LeaseAction::Ready)).bind(release).bind(now)
+        .fetch_optional(&st.db.pool).await;
+    match result {
+        Ok(Some(row)) => Json(row.identity(now)).into_response(),
+        Ok(None) => StatusCode::CONFLICT.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

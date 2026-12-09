@@ -105,6 +105,7 @@ impl<T> DatagramQueue<T> {
 
 #[derive(Clone)]
 struct OutboundRouter {
+    lease_deadline: watch::Sender<Option<Instant>>,
     priority_tx: mpsc::Sender<Frame>,
     normal_tx: mpsc::Sender<Frame>,
     datagram_q: Arc<DatagramQueue<Frame>>,
@@ -116,6 +117,18 @@ struct OutboundRouter {
 }
 
 impl OutboundRouter {
+    fn check_lease(&self) -> Result<(), TunnelError> {
+        if self
+            .lease_deadline
+            .borrow()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Err(TunnelError::ConnectionClosed)
+        } else {
+            Ok(())
+        }
+    }
+
     async fn send_stream_data(
         &self,
         frame: Frame,
@@ -158,6 +171,7 @@ impl OutboundRouter {
     }
 
     async fn send_priority(&self, frame: Frame) -> Result<(), TunnelError> {
+        self.check_lease()?;
         if frame.header.frame_type == FrameType::Data && frame.payload.is_empty() {
             return Ok(());
         }
@@ -168,6 +182,7 @@ impl OutboundRouter {
     }
 
     async fn send_normal(&self, frame: Frame) -> Result<(), TunnelError> {
+        self.check_lease()?;
         if frame.header.frame_type == FrameType::Data && frame.payload.is_empty() {
             return Ok(());
         }
@@ -178,6 +193,7 @@ impl OutboundRouter {
     }
 
     fn send_datagram(&self, frame: Frame) -> Result<(), TunnelError> {
+        self.check_lease()?;
         match self.datagram_q.push_drop_oldest(frame) {
             Ok(evicted) => {
                 if evicted {
@@ -215,6 +231,7 @@ impl StreamReceiver {
             self.consumed = 0;
         }
         let data = self.rx.recv().await;
+        self.outbound.check_lease()?;
         if data.as_ref().is_some_and(|data| !data.is_empty())
             && self.outbound.flow_control.load(Ordering::Acquire)
         {
@@ -296,6 +313,7 @@ pub struct MuxStream {
 
 impl MuxStream {
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TunnelError> {
+        self.outbound.check_lease()?;
         if *self.reset.borrow() {
             return Err(TunnelError::StreamReset);
         }
@@ -331,7 +349,9 @@ impl MuxStream {
     }
 
     pub async fn recv_datagram(&mut self) -> Result<Option<Bytes>, TunnelError> {
-        stream_io(&self.reset, async { Ok(self.dgram_rx.pop_async().await) }).await
+        let data = stream_io(&self.reset, async { Ok(self.dgram_rx.pop_async().await) }).await?;
+        self.outbound.check_lease()?;
+        Ok(data)
     }
 
     pub async fn write(&self, data: &[u8]) -> Result<(), TunnelError> {
@@ -490,6 +510,7 @@ pub struct MuxStreamReader {
 
 impl MuxStreamReader {
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TunnelError> {
+        self.rx.outbound.check_lease()?;
         if *self.reset.borrow() {
             return Err(TunnelError::StreamReset);
         }
@@ -523,12 +544,15 @@ impl MuxStreamReader {
     }
 
     pub async fn recv_datagram(&mut self) -> Result<Option<Bytes>, TunnelError> {
-        stream_io(&self.reset, async { Ok(self.dgram_rx.pop_async().await) }).await
+        let data = stream_io(&self.reset, async { Ok(self.dgram_rx.pop_async().await) }).await?;
+        self.rx.outbound.check_lease()?;
+        Ok(data)
     }
 
     /// Cancel-safe receive of either an unreliable datagram or a 2-byte length-prefixed
     /// UDP payload on the reliable fallback stream.
     pub async fn recv_udp_payload(&mut self, max_len: usize) -> Result<Option<Bytes>, TunnelError> {
+        self.rx.outbound.check_lease()?;
         let dgram_rx = &self.dgram_rx;
         let rx = &mut self.rx;
         let partial = &mut self.partial;
@@ -540,7 +564,7 @@ impl MuxStreamReader {
             *partial = Bytes::new();
         }
 
-        stream_io(&self.reset, async {
+        let data = stream_io(&self.reset, async {
             tokio::select! {
                 biased;
                 dgram = dgram_rx.pop_async() => match dgram {
@@ -552,7 +576,9 @@ impl MuxStreamReader {
                 framed = recv_length_prefixed(rx, framed_buf, closed, max_len) => framed,
             }
         })
-        .await
+        .await?;
+        self.rx.outbound.check_lease()?;
+        Ok(data)
     }
 }
 
@@ -775,6 +801,7 @@ impl Multiplexer {
             .and_then(|n| n.checked_sub(FRAME_HEADER_LEN));
 
         let outbound = OutboundRouter {
+            lease_deadline: watch::channel(None).0,
             priority_tx,
             normal_tx,
             datagram_q: datagram_q.clone(),
@@ -825,6 +852,7 @@ impl Multiplexer {
 
     /// Open a new outbound stream (locally initiated).
     pub async fn open_stream(&self) -> Result<MuxStream, TunnelError> {
+        self.outbound.check_lease()?;
         let mut state = self.state.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(TunnelError::ConnectionClosed);
@@ -1057,7 +1085,29 @@ impl Multiplexer {
     /// Request shutdown of the multiplexer and all streams without waiting for I/O.
     pub fn request_shutdown(&self) {
         self.closed.store(true, Ordering::Release);
+        self.outbound.lease_deadline.send_modify(|deadline| {
+            if deadline.is_some() {
+                *deadline = Some(Instant::now());
+            }
+        });
         self.shutdown.notify_one();
+    }
+
+    /// A lease is local authorization, separate from liveness/traffic. An expired
+    /// connection cannot be revived by a delayed renewal response.
+    pub fn set_lease_deadline(&self, deadline: Instant) -> bool {
+        let mut accepted = false;
+        self.outbound.lease_deadline.send_modify(|current| {
+            let now = Instant::now();
+            if !self.closed.load(Ordering::Acquire)
+                && deadline > now
+                && current.is_none_or(|old| old > now)
+            {
+                *current = Some(deadline);
+                accepted = true;
+            }
+        });
+        accepted
     }
 
     /// Shut down the multiplexer, closing all streams.
@@ -1127,8 +1177,27 @@ async fn run_event_loop<T: Transport>(
     closed: Arc<AtomicBool>,
     metrics: Arc<LinkMetrics>,
 ) {
+    let mut lease = outbound.lease_deadline.subscribe();
+    let expire_lease = async move {
+        loop {
+            let deadline = *lease.borrow_and_update();
+            tokio::select! {
+                biased;
+                _ = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => break,
+                changed = lease.changed() => if changed.is_err() { break; },
+            }
+        }
+    };
     let forward = async {
         loop {
+            if outbound.check_lease().is_err() {
+                break;
+            }
             let depth = (PRIORITY_BUFFER_SIZE.saturating_sub(outbound.priority_tx.capacity()))
                 + (OUTBOUND_BUFFER_SIZE.saturating_sub(outbound.normal_tx.capacity()))
                 + outbound.datagram_q.len();
@@ -1152,6 +1221,7 @@ async fn run_event_loop<T: Transport>(
                 recv_result = transport.recv_next() => {
                     match recv_result {
                         Ok(frame) => {
+                            if outbound.check_lease().is_err() { break; }
                             metrics.record_received_frame();
                             if dispatch_inbound_frame(
                                 frame,
@@ -1172,18 +1242,21 @@ async fn run_event_loop<T: Transport>(
                 }
 
                 Some(frame) = priority_rx.recv() => {
+                    if outbound.check_lease().is_err() { break; }
                     if send_outbound_frame(&mut transport, frame, &state).await.is_err() {
                         break;
                     }
                 }
 
                 Some(frame) = outbound.datagram_q.pop_async() => {
+                    if outbound.check_lease().is_err() { break; }
                     if send_outbound_frame(&mut transport, frame, &state).await.is_err() {
                         break;
                     }
                 }
 
                 Some(frame) = normal_rx.recv() => {
+                    if outbound.check_lease().is_err() { break; }
                     if send_outbound_frame(&mut transport, frame, &state).await.is_err() {
                         break;
                     }
@@ -1196,6 +1269,7 @@ async fn run_event_loop<T: Transport>(
     tokio::select! {
         biased;
         _ = shutdown.notified() => {}
+        _ = expire_lease => {}
         _ = forward => {}
     }
 
@@ -1422,6 +1496,35 @@ async fn dispatch_inbound_frame(
 mod tests {
     use super::*;
     use crate::transport::memory;
+
+    #[tokio::test]
+    async fn lease_expiry_fences_existing_streams_and_late_renewal() {
+        let (a, b) = memory::pair(16);
+        let client = Multiplexer::client(a);
+        let server = Multiplexer::server(b);
+        let mut stream = client.open_stream().await.unwrap();
+        stream.write(b"before").await.unwrap();
+        let mut remote = server.accept_stream().await.unwrap();
+        let mut buf = [0; 8];
+        assert_eq!(remote.read(&mut buf).await.unwrap(), 6);
+        assert!(server.set_lease_deadline(Instant::now() + Duration::from_millis(30)));
+        // A renewal before expiry may extend the lease; a response after it cannot.
+        assert!(server.set_lease_deadline(Instant::now() + Duration::from_millis(60)));
+        // Block the current-thread runtime: expiry must hold before its timer task
+        // gets to run after a process-like pause.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!server.set_lease_deadline(Instant::now() + Duration::from_secs(60)));
+        assert!(server.open_stream().await.is_err());
+        assert!(remote.read(&mut buf).await.is_err());
+        assert!(remote.write(b"after").await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf))
+                .await
+                .is_ok()
+        );
+        server.shutdown().await;
+        client.shutdown().await;
+    }
 
     #[tokio::test]
     async fn client_open_stream_assigns_odd_ids() {

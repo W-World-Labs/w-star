@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 
 PACKAGE = Path(sys.argv[1]).resolve()
+LEASE_FAULTS = '--lease-faults' in sys.argv[2:]
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -64,6 +65,7 @@ with tempfile.TemporaryDirectory(prefix='star-accept-') as directory, contextlib
         process = subprocess.Popen([str(PACKAGE / (name + '-linux-amd64')), *arguments],
                                    cwd=directory, env={**env, **config}, stdout=log, stderr=log)
         processes.append(process)
+        return process
 
     def cleanup():
         for process in reversed(processes):
@@ -77,7 +79,7 @@ with tempfile.TemporaryDirectory(prefix='star-accept-') as directory, contextlib
 
     stack.callback(cleanup)
     database = home / 'synthetic.db'
-    start('star-control', {'STAR_LISTEN': f'127.0.0.1:{control_port}', 'STAR_DATABASE_URL': f'sqlite://{database}?mode=rwc',
+    control_process = start('star-control', {'STAR_LISTEN': f'127.0.0.1:{control_port}', 'STAR_DATABASE_URL': f'sqlite://{database}?mode=rwc',
                           'STAR_PUBLIC_URL': control_url, 'STAR_JWT_SECRET': secrets.token_urlsafe(48)})
     wait(lambda: get(control_url + '/v1/health'), processes)
     if get(control_url + '/') != (Path(__file__).resolve().parents[1] / 'star-control/web/dist/index.html').read_bytes():
@@ -116,4 +118,24 @@ with tempfile.TemporaryDirectory(prefix='star-accept-') as directory, contextlib
     start('star-client', {'STAR_SERVER_URL': f'ws://127.0.0.1:{agent_port}', 'STAR_TOKEN': tunnel},
           ['http', str(origin_port), '--subdomain', 'ci'])
     wait(lambda: get(agent_url + '/', 'ci.agent.invalid') == marker, processes)
+    if LEASE_FAULTS:
+        with sqlite3.connect(database) as db:
+            generation, state = db.execute('SELECT generation,state FROM tunnel_sessions ORDER BY generation DESC LIMIT 1').fetchone()
+            assert generation > 0 and state == 'ready'
+        control_process.terminate()
+        control_process.wait(timeout=5)
+        started = time.monotonic()
+        while True:
+            try:
+                get(agent_url + '/', 'ci.agent.invalid')
+            except urllib.error.HTTPError as error:
+                if error.code not in (502, 503):
+                    raise
+                break
+            if time.monotonic() - started > 65:
+                raise SystemExit('Agent continued forwarding after its maximum lease TTL')
+            time.sleep(0.5)
+        assert processes[1].poll() is None, 'Agent itself must remain alive'
+        assert processes[2].poll() is None, 'Client must retry transient control failures'
+        print(f'Lease fault accepted: control stopped; live Agent fenced HTTP after {time.monotonic() - started:.1f}s; client retained retry behavior.')
     print('Accepted packaged control + agent + client: embedded SPA, OpenAPI, anonymous401, enrollment, control-verified token and real HTTP forwarding. No production data or listeners.')
