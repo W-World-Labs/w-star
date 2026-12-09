@@ -33,6 +33,7 @@ const SETUP_STAGE_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct StarClient {
     server_url: String,
     token: String,
+    control_url: Option<String>,
 }
 
 impl StarClient {
@@ -40,6 +41,17 @@ impl StarClient {
         Self {
             server_url: server_url.to_string(),
             token: token.to_string(),
+            control_url: None,
+        }
+    }
+
+    /// Resolve the current owner before every creation. Applications can close
+    /// a failed handle and call `create_after_failure` with its `server_url()` and `tunnel_id()`.
+    pub fn from_control(control_url: &str, token: &str) -> Self {
+        Self {
+            server_url: String::new(),
+            token: token.to_owned(),
+            control_url: Some(control_url.trim_end_matches('/').to_owned()),
         }
     }
 
@@ -47,31 +59,101 @@ impl StarClient {
     /// Connection and registration each have a five-second deadline. Failed or
     /// cancelled setup closes its transport; successful handles remain explicit-close.
     pub async fn create_tunnel(&self, opts: TunnelOptions) -> Result<TunnelHandle, SdkError> {
+        self.create_after_failure(opts, None, None).await
+    }
+
+    /// One bounded attempt. Retry retryable errors with backoff; never replay
+    /// application requests or writes. Pass the failed handle's endpoint only
+    /// after detecting a failure, not when opening an additional healthy session.
+    pub async fn create_after_failure(
+        &self,
+        mut opts: TunnelOptions,
+        failed_ws_url: Option<&str>,
+        failed_session_id: Option<&str>,
+    ) -> Result<TunnelHandle, SdkError> {
+        let mut server_url = self.server_url.clone();
+        if let Some(base) = &self.control_url {
+            star_tunnel::install_rustls_crypto_provider();
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(SETUP_STAGE_TIMEOUT)
+                .build()
+                .map_err(|_| SdkError::ConnectionFailed("cannot create control client".into()))?;
+            let mut response = http
+                .post(format!("{base}/v1/connect"))
+                .json(&serde_json::json!({"auth_token":self.token,"failed_ws_url":failed_ws_url,"failed_session_id":failed_session_id}))
+                .send()
+                .await
+                .map_err(|_| SdkError::ConnectionFailed("control unavailable".into()))?;
+            if !response.status().is_success() {
+                return Err(
+                    if response.status().is_server_error()
+                        || matches!(response.status().as_u16(), 409 | 429)
+                    {
+                        SdkError::ServerError {
+                            code: 4004,
+                            message: "ownership temporarily unavailable".into(),
+                        }
+                    } else {
+                        SdkError::AuthFailed("control denied tunnel access".into())
+                    },
+                );
+            }
+            #[derive(serde::Deserialize)]
+            struct Connect {
+                ws_url: String,
+                subdomain: String,
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| SdkError::ConnectionFailed("control read failure".into()))?
+            {
+                if bytes.len() + chunk.len() > 65536 {
+                    return Err(SdkError::ConnectionFailed(
+                        "control response exceeds 64 KiB".into(),
+                    ));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let resolved: Connect = serde_json::from_slice(&bytes)
+                .map_err(|_| SdkError::ConnectionFailed("invalid control response".into()))?;
+            server_url = resolved.ws_url;
+            opts.requested_subdomain = Some(resolved.subdomain);
+        }
+        self.create_at(&server_url, opts).await
+    }
+
+    async fn create_at(
+        &self,
+        server_url: &str,
+        opts: TunnelOptions,
+    ) -> Result<TunnelHandle, SdkError> {
         if opts.local_port == 0 {
             return Err(SdkError::TunnelCreationFailed(
                 "local target port must be nonzero".to_string(),
             ));
         }
         let connecting = async {
-            let mux = if self.server_url.starts_with("kcp://") {
+            let mux = if server_url.starts_with("kcp://") {
+                let transport = star_tunnel::transport::kcp::KcpTransport::connect_url(server_url)
+                    .await
+                    .map_err(SdkError::Tunnel)?;
+                Arc::new(Multiplexer::client(transport))
+            } else if server_url.starts_with("quic://") {
                 let transport =
-                    star_tunnel::transport::kcp::KcpTransport::connect_url(&self.server_url)
+                    star_tunnel::transport::quic::QuicTransport::connect_url(server_url)
                         .await
                         .map_err(SdkError::Tunnel)?;
                 Arc::new(Multiplexer::client(transport))
-            } else if self.server_url.starts_with("quic://") {
-                let transport =
-                    star_tunnel::transport::quic::QuicTransport::connect_url(&self.server_url)
-                        .await
-                        .map_err(SdkError::Tunnel)?;
-                Arc::new(Multiplexer::client(transport))
-            } else if let Some(tcp_addr) = self.server_url.strip_prefix("tcp://") {
+            } else if let Some(tcp_addr) = server_url.strip_prefix("tcp://") {
                 let transport = star_tunnel::transport::tcp::TcpTransport::connect(tcp_addr)
                     .await
                     .map_err(SdkError::Tunnel)?;
                 Arc::new(Multiplexer::client(transport))
             } else {
-                let transport = SdkWsTransport::connect(&self.server_url)
+                let transport = SdkWsTransport::connect(server_url)
                     .await
                     .map_err(SdkError::Tunnel)?;
                 Arc::new(Multiplexer::client(transport))
@@ -188,6 +270,7 @@ impl StarClient {
 
         let _ = setup_done.send(());
         Ok(TunnelHandle {
+            server_url: server_url.to_owned(),
             tunnel_id,
             public_url,
             mux,

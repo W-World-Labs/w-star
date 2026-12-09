@@ -306,6 +306,7 @@ enum ConfigAction {
 
 pub(crate) fn control_http_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build()?)
@@ -675,22 +676,35 @@ pub(crate) async fn resolve_connect_token(
     control_url: &str,
     token: &str,
 ) -> anyhow::Result<ConnectInfo> {
+    resolve_connect_after_failure(control_url, token, None, None).await
+}
+
+pub(crate) async fn resolve_connect_after_failure(
+    control_url: &str,
+    token: &str,
+    failed_ws_url: Option<&str>,
+    failed_session_id: Option<&str>,
+) -> anyhow::Result<ConnectInfo> {
     let http = control_http_client()?;
     let url = format!("{}/v1/connect", control_url.trim_end_matches('/'));
     let resp = http
         .post(&url)
-        .json(&serde_json::json!({ "auth_token": token }))
+        .json(&serde_json::json!({ "auth_token": token, "failed_ws_url": failed_ws_url, "failed_session_id":failed_session_id }))
         .send()
         .await?;
 
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("Control plane rejected connect token ({status}): {body}");
-    }
-
-    let raw: serde_json::Value = resp.json().await?;
+    let raw: serde_json::Value = resp.error_for_status()?.json().await?;
     parse_connect_response(&raw)
+}
+
+pub(crate) fn retryable_connect_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+        e.is_timeout()
+            || e.is_connect()
+            || e.status().is_some_and(|status| {
+                status.is_server_error() || matches!(status.as_u16(), 409 | 429)
+            })
+    })
 }
 
 /// Resolve a per-tunnel connect token via `POST {control}/v1/connect`, then run
@@ -711,7 +725,22 @@ pub(crate) async fn connect_tunnel(
     output: tunnel::OutputFormat,
     on_connected: impl FnOnce(&ConnectInfo),
 ) -> anyhow::Result<()> {
-    let info = resolve_connect_token(control, token).await?;
+    let mut attempt = 0;
+    let info = loop {
+        match resolve_connect_token(control, token).await {
+            Ok(info) => break info,
+            Err(error) if retryable_connect_error(&error) => {
+                tokio::time::sleep(w_util::backoff::backoff_delay(
+                    Duration::from_millis(500),
+                    attempt,
+                    Duration::from_secs(15),
+                ))
+                .await;
+                attempt = attempt.saturating_add(1);
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let endpoints = choose_transport_candidates(
         &info.ws_url,
         info.tcp_url.as_deref(),

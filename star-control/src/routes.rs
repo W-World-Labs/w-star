@@ -91,6 +91,9 @@ pub fn control_router(state: WebState) -> Router {
             get(moderation::admin_screenshot),
         )
         .route("/v1/connect", post(web_connect::connect))
+        .route("/v1/tunnels/route-binding", post(crate::ownership::bind))
+        .route("/v1/routing/snapshot", get(crate::ownership::snapshot))
+        .route("/v1/agents/{id}/drain", post(crate::ownership::drain))
         .route("/v1/audit", get(web_audit::list))
         .route("/v1/agents", get(crate::agents::handle_list_agents))
         .route("/v1/agents/enroll", post(crate::agents::handle_enroll))

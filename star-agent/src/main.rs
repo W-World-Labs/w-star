@@ -11,7 +11,6 @@ use star_proto::message::TunnelProtocol;
 use star_tunnel::Multiplexer;
 
 mod audit;
-mod authority;
 #[allow(dead_code)]
 mod cluster;
 mod config;
@@ -31,8 +30,6 @@ const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 pub struct AppState {
     pub config: AgentConfig,
     pub registry: Arc<AgentRegistry>,
-    /// Subdomain admission authority (local FCFS for Phase 0; control-verify in Phase 1).
-    pub authority: Arc<dyn authority::SubdomainAuthority>,
     /// Client for the control-plane /v1 API (register / heartbeat / verify).
     pub control: Option<Arc<ControlClient>>,
     /// Approach-A audit emitter. `None` when no control plane is configured
@@ -115,23 +112,6 @@ async fn run_agent(config: AgentConfig) {
             None
         };
 
-    let authority: Arc<dyn authority::SubdomainAuthority> = match (
-        &config.authority_url,
-        &config.authority_bearer_token,
-    ) {
-        (Some(url), Some(token)) => {
-            tracing::info!("Using W-Domain Open API authority at {}", url);
-            Arc::new(authority::WDomainAuthority::new(url.clone(), token.clone()))
-        }
-        (Some(_), None) | (None, Some(_)) => {
-            tracing::warn!(
-                "STAR_AUTHORITY_URL and STAR_AUTHORITY_BEARER_TOKEN must both be set; using control-plane admission"
-            );
-            Arc::new(authority::LocalFcfs)
-        }
-        (None, None) => Arc::new(authority::LocalFcfs),
-    };
-
     // Approach-A audit emitter (observe-only). Only wire it up when a control
     // plane is configured — otherwise there's nowhere to ship events.
     let audit_logger: Option<audit::StarAuditLogger> =
@@ -151,7 +131,6 @@ async fn run_agent(config: AgentConfig) {
     let state = Arc::new(AppState {
         config: config.clone(),
         registry: registry.clone(),
-        authority,
         control: control.clone(),
         audit: audit_logger,
         telemetry: telemetry.clone(),
@@ -789,54 +768,10 @@ async fn handle_tunnel_session(
         }
     };
 
-    let authority_enabled =
-        state.config.authority_url.is_some() && state.config.authority_bearer_token.is_some();
     let lease_request_started = std::time::Instant::now();
     let session_id = uuid::Uuid::new_v4().to_string();
 
-    let (approved_subdomain_str, wid_sub, control_tunnel_id, lease) = if authority_enabled {
-        let authority_operation = state
-            .telemetry
-            .operation("agent.subdomain_authorize", traceparent);
-        let authority_traceparent = authority_operation.traceparent();
-        match tokio::time::timeout(
-            CONTROL_REQUEST_TIMEOUT,
-            state.authority.authorize(
-                &token,
-                requested_subdomain.as_deref(),
-                protocol,
-                authority_traceparent.as_deref(),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(authorized)) => {
-                authority_operation.finish("ok", serde_json::json!({"outcome": "allowed"}));
-                (authorized.subdomain, authorized.owner, None, None)
-            }
-            Ok(Err(authority::AuthorityError::Denied(_))) => {
-                authority_operation.finish("rejected", serde_json::json!({"outcome": "denied"}));
-                reject_tunnel(&mux, 4003, "tunnel token rejected").await;
-                return "rejected";
-            }
-            Ok(Err(authority::AuthorityError::Unavailable(_))) => {
-                authority_operation.finish(
-                    "error",
-                    serde_json::json!({"error_class": "authority_unavailable"}),
-                );
-                reject_tunnel(&mux, 4004, "tunnel authority unavailable").await;
-                return "error";
-            }
-            Err(_) => {
-                authority_operation.finish(
-                    "timeout",
-                    serde_json::json!({"error_class": "authority_timeout"}),
-                );
-                reject_tunnel(&mux, 4004, "tunnel authority unavailable").await;
-                return "timeout";
-            }
-        }
-    } else {
+    let (approved_subdomain_str, wid_sub, control_tunnel_id, lease) = {
         // Admission: verify the client's tunnel token against the control plane.
         // If `allow_static_tokens` is configured (debug mode) and the token is in the
         // list, skip control-verify. Otherwise, call control's /v1/control/tunnels/verify.
@@ -858,6 +793,7 @@ async fn handle_tunnel_session(
                             &token,
                             requested_subdomain.as_deref().unwrap_or(""),
                             &session_id,
+                            &state.config.agent_id,
                             protocol,
                             verify_traceparent.as_deref(),
                         ),
@@ -950,8 +886,6 @@ async fn handle_tunnel_session(
         Some(approved_subdomain_str)
     };
 
-    let release_token = token.clone();
-    let release_subdomain = approved_subdomain.clone();
     let info = match state.registry.register_with_control_id(
         mux.clone(),
         token,
@@ -979,34 +913,6 @@ async fn handle_tunnel_session(
     // Fence all existing stream handles before telling control the lease is free.
     mux.request_shutdown();
     state.registry.remove(&info.tunnel_id);
-    if authority_enabled && !info.is_superseded() {
-        let release_operation = state
-            .telemetry
-            .operation("agent.subdomain_release", traceparent);
-        let release_traceparent = release_operation.traceparent();
-        match tokio::time::timeout(
-            CONTROL_REQUEST_TIMEOUT,
-            state.authority.release(
-                &release_token,
-                release_subdomain.as_deref(),
-                release_traceparent.as_deref(),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(())) => {
-                release_operation.finish("ok", serde_json::json!({"outcome": "released"}))
-            }
-            Ok(Err(_)) => release_operation.finish(
-                "error",
-                serde_json::json!({"error_class": "authority_unavailable"}),
-            ),
-            Err(_) => release_operation.finish(
-                "timeout",
-                serde_json::json!({"error_class": "authority_timeout"}),
-            ),
-        }
-    }
     outcome
 }
 
@@ -1087,10 +993,14 @@ async fn run_registered_tunnel(
                 _ = renewal.tick(), if info.lease.is_some() => {
                     if let (Some(ctl), Some(lease)) = (&state.control, &info.lease) {
                         let started = std::time::Instant::now();
-                        if let Ok(Ok(updated)) = tokio::time::timeout(CONTROL_REQUEST_TIMEOUT, ctl.lease(lease, "renew")).await
-                            && !mux.set_lease_deadline(started + std::time::Duration::from_secs(updated.ttl_secs.saturating_sub(5)))
-                        {
-                            break "expired";
+                        match tokio::time::timeout(CONTROL_REQUEST_TIMEOUT, ctl.lease(lease, "renew")).await {
+                            Ok(Ok(updated)) => {
+                                if !mux.set_lease_deadline(started + std::time::Duration::from_secs(updated.ttl_secs.saturating_sub(5))) {
+                                    break "expired";
+                                }
+                            }
+                            Ok(Err(control_client::LeaseError::Rejected)) => break "revoked",
+                            _ => {}, // transport failures never extend the current deadline
                         }
                     }
                     continue;
@@ -1248,13 +1158,10 @@ mod tests {
         let mut config = AgentConfig::from_env();
         config.l2_domain = "raw.test".to_string();
         config.allow_static_tokens = vec!["raw-token".to_string()];
-        config.authority_url = None;
-        config.authority_bearer_token = None;
         let registry = Arc::new(AgentRegistry::new(config.l2_domain.clone(), 40_000, 40_010));
         let state = Arc::new(AppState {
             config,
             registry,
-            authority: Arc::new(authority::LocalFcfs),
             control: None,
             audit: None,
             telemetry: star_telemetry::Telemetry::disabled(),
@@ -1309,8 +1216,6 @@ mod tests {
         let mut config = AgentConfig::from_env();
         config.l2_domain = "quic.test".to_string();
         config.allow_static_tokens = vec!["quic-token".to_string()];
-        config.authority_url = None;
-        config.authority_bearer_token = None;
         config.listen_quic = Some("127.0.0.1:0".to_string());
         config.quic_cert_file = Some(cert_path.to_string_lossy().into_owned());
         config.quic_key_file = Some(key_path.to_string_lossy().into_owned());
@@ -1320,7 +1225,6 @@ mod tests {
         let state = Arc::new(AppState {
             config,
             registry,
-            authority: Arc::new(authority::LocalFcfs),
             control: None,
             audit: None,
             telemetry: star_telemetry::Telemetry::disabled(),
@@ -1388,8 +1292,6 @@ mod tests {
         let mut config = AgentConfig::from_env();
         config.l2_domain = "kcp.test".to_string();
         config.allow_static_tokens = vec!["kcp-token".to_string()];
-        config.authority_url = None;
-        config.authority_bearer_token = None;
         config.listen_kcp = Some("127.0.0.1:0".to_string());
         config.kcp_cert_file = Some(cert_path.to_string_lossy().into_owned());
         config.kcp_key_file = Some(key_path.to_string_lossy().into_owned());
@@ -1401,7 +1303,6 @@ mod tests {
         let state = Arc::new(AppState {
             config,
             registry,
-            authority: Arc::new(authority::LocalFcfs),
             control: None,
             audit: None,
             telemetry: star_telemetry::Telemetry::disabled(),

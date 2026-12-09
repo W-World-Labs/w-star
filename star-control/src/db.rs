@@ -357,6 +357,20 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_machines_owner
                 ON machines (owner_user_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS routing_clock (
+                id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL
+            );
+            INSERT INTO routing_clock VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET revision = revision + 1;
+            CREATE TABLE IF NOT EXISTS external_tunnels (
+                tunnel_id INTEGER PRIMARY KEY, authority TEXT NOT NULL, resource_id TEXT NOT NULL,
+                owner TEXT NOT NULL, fqdn TEXT NOT NULL, UNIQUE(authority, resource_id)
+            );
+            CREATE TABLE IF NOT EXISTS tunnel_bindings (
+                tunnel_id INTEGER PRIMARY KEY, domain TEXT NOT NULL UNIQUE, read_token_hash TEXT NOT NULL UNIQUE,
+                agents_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                cooldowns_json TEXT NOT NULL DEFAULT '{}', migrated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS draining_agents (node_id TEXT PRIMARY KEY);
             "#,
         )
         .execute(&self.pool)
@@ -370,8 +384,25 @@ impl Db {
             "ALTER TABLE tunnels ADD COLUMN claim_token TEXT",
             "ALTER TABLE tunnels ADD COLUMN creator_ip TEXT",
             "ALTER TABLE tunnels ADD COLUMN review_status TEXT NOT NULL DEFAULT 'approved'",
+            "ALTER TABLE tunnel_sessions ADD COLUMN credential_hash TEXT NOT NULL DEFAULT ''",
         ] {
             let _ = sqlx::query(sql).execute(&self.pool).await;
+        }
+        for table in [
+            "tunnels",
+            "tunnel_sessions",
+            "external_tunnels",
+            "tunnel_bindings",
+            "draining_agents",
+        ] {
+            for event in ["INSERT", "UPDATE", "DELETE"] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "CREATE TRIGGER IF NOT EXISTS routing_{table}_{event} AFTER {event} ON {table}
+                    BEGIN UPDATE routing_clock SET revision = revision + 1 WHERE id = 1; END"
+                )))
+                .execute(&self.pool)
+                .await?;
+            }
         }
         let _ = sqlx::query(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_tunnels_claim_token \

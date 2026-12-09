@@ -230,9 +230,27 @@ impl AgentRegistry {
     }
 
     pub fn lookup_by_subdomain(&self, subdomain: &str) -> Option<Arc<Multiplexer>> {
+        self.lookup_fenced(subdomain, None).map(|(mux, _)| mux)
+    }
+
+    pub fn lookup_fenced(
+        &self,
+        subdomain: &str,
+        expected: Option<&str>,
+    ) -> Option<(Arc<Multiplexer>, Option<String>)> {
         let routes = self.routes.read().unwrap();
         let tunnel_id = routes.subdomain_index.get(subdomain)?;
-        Self::ready_mux(routes.tunnels.get(tunnel_id)?)
+        let entry = routes.tunnels.get(tunnel_id)?;
+        let fence = entry.info.lease.as_ref().map(|l| {
+            format!(
+                "{}:{}:{}:{}",
+                l.authority_epoch, l.tunnel_id, l.generation, l.session_id
+            )
+        });
+        if expected.is_some() && expected != fence.as_deref() {
+            return None;
+        }
+        Self::ready_mux(entry).map(|mux| (mux, fence))
     }
 
     fn ready_mux(entry: &TunnelEntry) -> Option<Arc<Multiplexer>> {

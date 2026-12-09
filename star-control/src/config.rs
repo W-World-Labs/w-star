@@ -2,6 +2,8 @@ use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
+    #[serde(default)]
+    pub routing: RoutingConfig,
     pub listen_ws: String,
     pub listen_tcp: Option<String>,
     pub domain: String,
@@ -15,6 +17,13 @@ pub struct ServerConfig {
     pub moderation: ModerationConfig,
     pub webhooks: WebhookConfig,
     pub web: WebConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RoutingConfig {
+    pub origins: std::collections::BTreeMap<String, String>,
+    pub authority_url: Option<String>,
+    pub authority_bearer_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -104,6 +113,20 @@ pub struct WebConfig {
 impl ServerConfig {
     pub fn from_env() -> Self {
         Self {
+            routing: RoutingConfig {
+                origins: serde_json::from_str(
+                    &std::env::var("STAR_ROUTING_ORIGINS").unwrap_or_else(|_| "{}".into()),
+                )
+                .expect(
+                    "STAR_ROUTING_ORIGINS must be a JSON map of Agent IDs to dedicated origin URLs",
+                ),
+                authority_url: std::env::var("STAR_AUTHORITY_URL")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
+                authority_bearer_token: std::env::var("STAR_AUTHORITY_BEARER_TOKEN")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
+            },
             listen_ws: env_or("STAR_LISTEN", "0.0.0.0:8443"),
             control_plane_url: std::env::var("STAR_CONTROL_URL").ok(),
             listen_tcp: std::env::var("STAR_LISTEN_TCP").ok(),

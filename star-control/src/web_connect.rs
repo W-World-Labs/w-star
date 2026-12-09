@@ -21,6 +21,8 @@ use crate::WebState;
 #[derive(Debug, Deserialize)]
 pub struct ConnectRequest {
     pub auth_token: String,
+    pub failed_ws_url: Option<String>,
+    pub failed_session_id: Option<String>,
 }
 
 /// POST /v1/connect — resolve connection info from a tunnel connection token.
@@ -32,22 +34,9 @@ pub struct ConnectRequest {
 /// Public chain: no session, no agent bearer. The token is the credential.
 pub async fn connect(State(st): State<WebState>, Json(body): Json<ConnectRequest>) -> Response {
     // Resolve the tunnel bound to this token. Never log the token or any body.
-    let tunnel = match st.db.find_tunnel_by_token(&body.auth_token).await {
-        Ok(Some(t)) => t,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "invalid token"})),
-            )
-                .into_response();
-        }
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "db error"})),
-            )
-                .into_response();
-        }
+    let tunnel = match crate::ownership::resolve_token(&st, &body.auth_token, None).await {
+        Ok(tunnel) => tunnel,
+        Err(error) => return error.into_response(),
     };
 
     // Expired guest temps cannot connect (same rule as verify).
@@ -68,17 +57,16 @@ pub async fn connect(State(st): State<WebState>, Json(body): Json<ConnectRequest
             .into_response();
     }
 
-    // The agent that owns this tunnel must be online to accept the connection;
-    // its advertised ws_url is what it broadcast on register (e.g. wss://a.…).
-    let agent = match st.cp.find_agent(&tunnel.node_id) {
-        Some(a) => a,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "agent offline"})),
-            )
-                .into_response();
-        }
+    let (tunnel, agent) = match crate::ownership::select_owner(
+        &st,
+        &tunnel,
+        body.failed_ws_url.as_deref(),
+        body.failed_session_id.as_deref(),
+    )
+    .await
+    {
+        Ok(owner) => owner,
+        Err(error) => return error.into_response(),
     };
 
     Json(serde_json::json!({

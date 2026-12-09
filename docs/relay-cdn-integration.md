@@ -228,40 +228,41 @@ resolve  -> ready owner or explicit unavailable/revoked, with revision
 
 ### S3：发布就绪归属，统一外部权限边界
 
-- [ ] `/v1/connect` 负责解析/预约连接目标，不把“调用解析”视为会话就绪或续租。
+- [x] `/v1/connect` 负责解析/预约连接目标，不把“调用解析”视为会话就绪或续租。
   Agent 完成授权、注册及监听准备，再通过 ready CAS 发布；超时预约回收。
-- [ ] 区分永久错误（凭据失效、撤权、协议不允许）与暂态错误（迁移、冲突、预约中）。
-  当前 CLI 遇到所有显式注册拒绝都会退出，需按可重试错误重新解析；SDK同步更新。
-- [ ] 归属只读接口输出完整的绑定集合快照：权威 epoch、snapshot revision、完整性标记、
+- [x] 区分永久错误（凭据失效、撤权、协议不允许）与暂态错误（迁移、冲突、预约中）。
+  CLI 对暂态解析错误/4004 重新解析并退避，权限拒绝退出；SDK 提供控制面解析及显式重试接口。
+- [x] 归属只读接口输出完整的绑定集合快照：权威 epoch、snapshot revision、完整性标记、
   每条身份/代次/状态/期限、专用回源地址和 Host/SNI。一次读取使用一致的数据库快照。
   只有完整成功的响应才能据“缺失”撤销路由；网络超时不能被当成空集合。
-- [ ] W-Domain 继续只拥有域名使用许可，Star 拥有运行会话。当前外部 authority 分支
+- [x] W-Domain 继续只拥有域名使用许可，Star 拥有运行会话。当前外部 authority 分支
   绕过 Star control，需要将受管隧道统一接入上述状态机；静态调试凭据不得启用自动迁移。
-- [ ] W-Domain verify 目前只返回 owner。按需增加已验证的完整 FQDN、稳定凭据/资源 ID
+- [x] W-Domain verify 目前只返回 owner。按需增加已验证的完整 FQDN、稳定凭据/资源 ID
   和权限有效期，使 Star 能建立稳定映射、在续租时复核撤权；不在 W-Domain 新建
   另一张运行归属表。现有 release 维持审计语义，补会话标识只用于关联，不把其成功
   响应当作 Star 已释放。只认可配置中登记的 authority，不接收客户端任意 authority URL。
-- [ ] ready 表示隧道和路由可服务，不保证用户应用健康；回源链路验证使用受控探测，
+- [x] ready 表示隧道和路由可服务，不保证用户应用健康；回源链路验证使用受控探测，
   不占用用户 `/ws`、`/v1/health` 等路径，不向业务接口自动写入探测数据。
 
 ### S4：W-CDN 保存派生路由，拒绝陈旧归属
 
-- [ ] 在现有 tunnel 站点中加入显式 Star 实例与稳定隧道绑定；所有权须由 Star 校验，
+- [x] 在现有 tunnel 站点中加入显式 Star 实例与稳定隧道绑定；所有权须由 Star 校验，
   不能用 CDN tenant 字符串替代。手动固定回源站点保留其现有含义，禁止同一绑定被
   手工 origins 与自动同步同时写入；切换受管模式时只保留一个生效来源。
-- [ ] W-CDN 控制面增加一个有界、可取消的同步任务，初期每 5 秒拉取已绑定集合，
+- [x] W-CDN 控制面增加一个有界、可取消的同步任务，初期每 5 秒拉取已绑定集合，
   启动时全量校准；无需另建守护进程或消息总线。使用 Star 的只读范围凭据，不能借用
   Agent enrollment token 或把 CDN admin token交给 Star 客户端。
-- [ ] 持久化每个 Star 来源的 epoch/revision 高水位，幂等应用；不接受旧修订覆盖新状态。
+- [x] 持久化每个 Star 来源的 epoch/revision 高水位，幂等应用；不接受旧修订覆盖新状态。
   验证回源 IP、端口、Host、TLS 和允许节点，控制面写入的派生字段对普通 PUT/PATCH只读。
-- [ ] 继续沿用已签名配置包、版本及 AppliedConfig。租约信息刷新也必须到达边缘；
+- [x] 继续沿用已签名配置包、版本及 AppliedConfig。租约信息刷新也必须到达边缘；
   只变期限时更新快照，渲染字节相同则不 reload。不能因为版本相同就跳过租约更新。
-- [ ] nginx 向 Agent 传递确定的隧道/代次，并覆盖访客提供的同名字段。代次是路由
+- [x] nginx 向 Agent 传递确定的隧道/代次，并覆盖访客提供的同名字段。代次是路由
   一致性条件，不是访问密钥；Agent 无论有无该字段都必须执行本地租约与权限检查。
-- [ ] 将 CDN 心跳、配置拉取、预热任务及租约失效检查解耦，配置应用仍只允许一个
-  串行执行者。独立到期任务将失效绑定变成明确 503，不能落回普通缓存或默认源站。
-  edge 进程崩溃时由 Star 的租约检查继续阻止旧归属服务，不能仅依赖 nginx reload 定时器。
-- [ ] 回执至少能关联 config version、binding、generation/revision 和实际应用结果。
+- [x] 将 CDN 心跳、配置拉取、预热任务及租约失效检查解耦，配置应用仍只允许一个
+  串行执行者。nginx 每次新请求通过 loopback `auth_request` 检查单调期限；失效明确 503，
+  不能落回缓存/默认源站。edge 退出或重载失败同样关闭新入口，不依赖 reload 定时器。
+  已建立长连接由 Agent mux 租约终止；仅 CDN 同步中断而 Agent 权限仍有效时，不强杀存量连接。
+- [x] 回执至少能关联 config version、binding、generation/revision 和实际应用结果。
   版本数字递增不等于归属正确；NGINX 测试/重载后需核对入口确实命中新代次。
 
 ### S5：先失效，再就绪，再切换
@@ -287,18 +288,18 @@ sequenceDiagram
     S-->>A: stale，拒绝修改
 ```
 
-- [ ] 目标候选必须在线、支持租约协议、未 draining、协议/端口/域名/TLS 条件匹配。
+- [x] 目标候选必须在线、支持租约协议、未 draining、协议/端口/域名/TLS 条件匹配。
   当前数据库唯一键是 `(node_id, subdomain)`，不能只替换 node_id。首版预检目标名称
   冲突；冲突时选其他节点或明确失败，绝不接管另一个用户的同名路由。
-- [ ] CDN 对外域名保持稳定，专用 origin Host/SNI可随目标改变。直接暴露 Agent 特有
+- [x] CDN 对外域名保持稳定，专用 origin Host/SNI可随目标改变。直接暴露 Agent 特有
   域名的隧道，只有配置了共享域名与证书且路由唯一时才进入迁移池，否则保持固定归属。
-- [ ] 第一期采用 break-before-make：旧租约终止之后才让新节点成为活动归属；新节点
+- [x] 第一期采用 break-before-make：旧租约终止之后才让新节点成为活动归属；新节点
   就绪之后才切换 CDN。没有在线客户端就没有可用回源，控制面不能凭空迁移本地服务。
-- [ ] 复用选点与退避，增加失败节点冷却和迁移次数限制；旧节点恢复不自动抢回。
+- [x] 复用选点与退避，增加失败节点冷却和迁移次数限制；旧节点恢复不自动抢回。
   取消或失败的迁移同样不能降低代次；回退旧机器也必须取得新代次。
-- [ ] draining 先停止新分配，到期限后主动结束/迁移，初版不承诺维持既有长连接。
+- [x] draining 先停止新分配，到期限后主动结束/迁移，初版不承诺维持既有长连接。
   非幂等 HTTP 请求遇到断线保持结果未知，不由 nginx 或 Star 自动重放。
-- [ ] 故障指标分开记录：探测、租约失效、重连、就绪、同步、配置应用和边缘确认时间。
+- [x] 故障指标分开记录：探测、租约失效、重连、就绪、同步、配置应用和边缘确认时间。
   总恢复时间包含各阶段等待；60/15/5 秒只是初始租约参数，不是可用性 SLA。
 
 ### S6：最小且必要的验收及兼容升级
@@ -331,11 +332,13 @@ CI/CD；下次提交前再处理已知流水线问题。是否启用远程测试
 - [x] 确定状态模型、实施顺序、首版边界和验收矩阵。
 - [x] S1 首批：原生控制面会话代次、幂等与条件释放。
 - [x] S2 首批：原生控制面续租、mux 本地失效及普通重启保护。
-- [ ] S1/S2 迁移前补齐：路由修订号、外部权限映射、完整故障矩阵。
-- [ ] S3 就绪快照、客户端协议及外部权限接入。
-- [ ] S4 W-CDN 自动归属同步。
-- [ ] S5 HTTP/CDN 故障迁移与排空。
-- [ ] S6 两节点/两入口故障演练与分批启用。
+- [x] S1/S2 迁移前补齐：路由修订号、外部权限映射。
+- [ ] 时钟跳变、旧备份恢复与跨地域分区的剩余故障矩阵。
+- [x] S3 就绪快照、客户端协议及外部权限接入。
+- [x] S4 W-CDN 自动归属同步。
+- [x] S5 HTTP/CDN 故障迁移与排空（无缝长连接迁移不在本期）。
+- [x] S6 本机两个真实 Agent/两个 nginx 边缘的实际故障演练。
+- [ ] 跨地域测试入口分批启用，核对真实 W-ID、TLS和长期运行。
 
 
 ## 2026-12-08 实际接通验收
@@ -345,3 +348,73 @@ W-CDN `0e2a9a0` 已部署到纽约控制面及纽约、英国两个边缘，Star
 验收修复了 Agent 未知长度请求整包缓冲，并把 HTTP 分块编码合并为有界 mux 写入。分块 8 MiB 在此路径由约 15 秒降到 5.3–5.4 秒；提前拒绝探测由 80 次中 3 次错误变为本轮 80 次均返回正确 413。Caddy 隧道路由设置正数 10 毫秒刷新间隔后，已知长度响应也能在源站三秒暂停结束前到达。此前在相同 CDN/Caddy 配置及 Star `b11e4bf` 下，66 秒空闲后的 WebSocket 往返也通过。这些结果不代表任意网络的性能或故障率保证。
 
 保留原有身份、配置、证书及回滚包，验收结束清理精确识别的临时站点和隧道。此阶段仍是内部管理员核实归属后的固定绑定，不包含自动同步、代次租约或节点迁移。
+
+
+## 2026-12-09：就绪归属与外部权限实现
+
+Star control 是唯一运行归属权威。新增表沿用 SQLite 自举的增量 schema：
+`external_tunnels` 保存 authority/resource/owner/FQDN，`tunnel_bindings` 保存域名、
+只读 token 哈希、候选池和冷却，`routing_clock` 保存持久修订号，`draining_agents`
+保存排空状态。会话额外记录凭据哈希，换凭据后旧会话不能续租。没有另设归属服务。
+
+控制面配置：
+
+```sh
+STAR_AUTHORITY_URL=https://wdomain.example.invalid
+STAR_AUTHORITY_BEARER_TOKEN=<W-ID scoped service credential>
+STAR_ROUTING_ORIGINS='{"agent-a":"https://192.0.2.10:443","agent-b":"https://192.0.2.11:443"}'
+```
+
+后两台必须是经过登记的专用 Agent 回源入口。HTTP 只允许 loopback；HTTPS 必须以
+IP:port 拨号，使用快照提供的 Host/SNI并验证证书。不能把 CDN 对外域名配置成回源。
+`STAR_AUTHORITY_*` 放在 control；Agent 中旧的独立 authority 分支已删除。W-Domain
+仅验证权限，返回资源 UUID、凭据 UUID、owner、FQDN和 60 秒权限上界。准入、ready、
+续租、快照均重新核验；拒绝不继续服务，权限服务故障不延长已授予期限。
+
+接口（也见 OpenAPI）：
+
+- `POST /v1/tunnels/route-binding`：body 为 `auth_token,domain,agents,enabled`。
+  外部隧道仅能绑定已核验的 FQDN；返回一次 `read_token`。再次绑定即轮换只读凭据。
+- `GET /v1/routing/snapshot`：Bearer 只读 token；每个来源只读一个完整绑定。
+  返回 `complete,authority_epoch,revision,tunnel_id,domain,route`。`route:null`
+  是完整的不可用状态；503/超时不是空快照。ready route 包含代次/会话/节点、
+  origin URL/Host和保守 `valid_for_secs`（最多 55 秒）。
+- `POST /v1/connect`：可带 `failed_ws_url,failed_session_id`，只在真实连接失败后报告。
+  失败节点冷却 120 秒，迁移间隔至少 30 秒；跨节点前等待所有旧 grant 终止。
+  选择候选时检查在线、协议能力、排空、池、专用入口与 `(node_id,subdomain)` 冲突。
+- `POST /v1/agents/{id}/drain`：超管身份，`{draining:true}`；停止准入和续租，
+  由当前租约安全终止后重连迁移。没有显式池的旧固定隧道不会自动换归属。
+
+CLI 使用 `star http <port> --control <control-url> --token <tunnel-token>`；不要传
+固定 `--server`，否则绕过重新解析。启动时和重连时对暂态错误做有上限的退避，
+遇到撤权等永久拒绝退出。SDK 用 `StarClient::from_control`，每次创建重新解析；
+故障后先关闭旧 handle，再用其 `server_url()` 和会话 `tunnel_id()` 调用 `create_after_failure`。
+`SdkError::is_retryable()` 帮助调用方退避；SDK 不自动重放应用流或写操作。
+
+nginx 覆盖访客 `X-Star-Route`，Agent 原子检查
+`epoch:tunnel_id:generation:session_id`，在交给用户应用前去掉该头，响应标记来自
+真实 Agent 会话，应用不能伪造 HTTP 或 WebSocket 101 的代次标记。
+
+### 本期边界
+
+仍是单 Star control、单 W-CDN control 的单写者部署。控制面普通重启等待旧 epoch
+最大 TTL；恢复旧备份还须人工隔离写主、等待已授予最大 TTL、核对 CDN 高水位，
+不能通过降低 revision 解锁旧路由。当前不支持无客户端恢复本地服务、不迁移正在
+执行的写请求，也不保证存量 WebSocket 无断线。业务应用 5xx 不自动导致归属迁移；
+归属 ready、传输在线和应用健康是不同信号。跨地域 TLS/公网证书、生产 W-ID、
+真实网络分区和长时间 soak 属于后续分批启用验收，不能用本机结果代替。
+
+
+### 本轮实演收据
+
+2026-12-09 本机双 Agent/双 nginx 的真实进程演练全部通过：SIGKILL 持有者后
+64.98 秒切到另一 Agent；旧 Agent 返回和迟到 release 不改变新归属；旧快照重放
+46.87 秒后两个入口关闭；W-Domain 撤权 4.94 秒后两个入口关闭。明确拒绝续租会
+立即终止会话，网络/5xx 只保留原期限。控制面 SIGSTOP 时持续 WebSocket 和 HTTP
+在 50.98 秒内停止，恢复后两入口重新获得 ready 归属。真实 nginx 校验失败保留
+旧回执，旧 fence 无法访问替换会话；旧会话失败报告也不能排空新的有效会话。
+
+记录与可执行脚本位于相邻 W-CDN 仓库：`docs/star-failover-20261209.json`、
+`docs/star-tunnel-origin.md`、`scripts/accept-star-failover.py`。包含实际二进制哈希、
+测量与限制；W-ID 采用身份夹具，W-Domain/PostgreSQL、Star、W-CDN、nginx 均运行
+真实进程。未变更生产 DNS、未发布版本，也没有把单机实演当作跨地域 SLA。

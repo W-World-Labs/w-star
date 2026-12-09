@@ -18,6 +18,7 @@ pub struct TunnelInfo {
 /// A handle to an active tunnel. Dropping it does NOT close the tunnel;
 /// call `.close()` explicitly for graceful shutdown.
 pub struct TunnelHandle {
+    pub(crate) server_url: String,
     pub(crate) tunnel_id: String,
     pub(crate) public_url: String,
     pub(crate) mux: std::sync::Arc<star_tunnel::Multiplexer>,
@@ -26,6 +27,9 @@ pub struct TunnelHandle {
 }
 
 impl TunnelHandle {
+    pub fn server_url(&self) -> &str {
+        &self.server_url
+    }
     pub fn public_url(&self) -> &str {
         &self.public_url
     }

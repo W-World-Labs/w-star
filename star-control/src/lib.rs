@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod moderation;
 pub mod openapi;
+pub mod ownership;
 pub mod p2p;
 pub mod routes;
 pub mod web_audit;

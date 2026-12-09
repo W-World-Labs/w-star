@@ -122,8 +122,17 @@ pub async fn handle_http_proxy(
     };
 
     // Lookup tunnel
-    let mux = match state.registry.lookup_by_subdomain(&subdomain) {
-        Some(mux) => mux,
+    let expected = req
+        .headers()
+        .get("x-star-route")
+        .and_then(|v| v.to_str().ok());
+    if req.headers().get_all("x-star-route").iter().count() > 1
+        || (req.headers().contains_key("x-star-route") && expected.is_none())
+    {
+        return (StatusCode::BAD_REQUEST, "invalid route identity").into_response();
+    }
+    let (mux, served_fence) = match state.registry.lookup_fenced(&subdomain, expected) {
+        Some(route) => route,
         None => {
             if state.registry.is_suspended_subdomain(&subdomain) {
                 return (
@@ -140,6 +149,7 @@ pub async fn handle_http_proxy(
                 .into_response();
         }
     };
+    req.headers_mut().remove("x-star-route");
 
     let request_version = req.version();
     let method = req.method().clone();
@@ -376,6 +386,12 @@ pub async fn handle_http_proxy(
         let mut response = Response::new(Body::empty());
         *response.status_mut() = status;
         *response.headers_mut() = resp_headers;
+        response.headers_mut().remove("x-star-route");
+        if let Some(fence) = served_fence
+            && let Ok(value) = fence.parse()
+        {
+            response.headers_mut().insert("x-star-route", value);
+        }
         tokio::spawn(async move {
             let mut sent_bytes = req_bytes;
             let mut received_bytes = 0;
@@ -532,6 +548,9 @@ pub async fn handle_http_proxy(
     }
     let mut has_ct = false;
     for (name, value) in &resp_headers {
+        if name.as_str().eq_ignore_ascii_case("x-star-route") {
+            continue;
+        }
         if name.as_str().eq_ignore_ascii_case("content-type") {
             has_ct = true;
         }
@@ -539,6 +558,9 @@ pub async fn handle_http_proxy(
     }
     if !has_ct {
         builder = builder.header("content-type", "application/octet-stream");
+    }
+    if let Some(fence) = served_fence {
+        builder = builder.header("x-star-route", fence);
     }
     builder
         .body(Body::from_stream(ReceiverStream::new(rx)))

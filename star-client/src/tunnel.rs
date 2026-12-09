@@ -53,14 +53,48 @@ pub async fn run_tunnel_with_options(
     let max_misses = configured_max_misses();
     let mut attempt: u32 = 0;
     let mut endpoints: Vec<String> = initial_endpoints.to_vec();
+    let mut requested_subdomain = subdomain.map(str::to_owned);
+    let mut failed_ws_url: Option<String> = None;
+    let mut failed_session_id: Option<String> = None;
 
     loop {
         if attempt > 0
             && let Some(ref target) = refresh
-            && let Ok(updated) = refresh_connect_endpoints(target).await
-            && !updated.is_empty()
         {
-            endpoints = updated;
+            match crate::resolve_connect_after_failure(
+                &target.control_url,
+                &target.auth_token,
+                failed_ws_url.as_deref(),
+                failed_session_id.as_deref(),
+            )
+            .await
+            {
+                Ok(info) => {
+                    endpoints = crate::choose_transport_candidates(
+                        &info.ws_url,
+                        info.tcp_url.as_deref(),
+                        info.quic_url.as_deref(),
+                        info.kcp_url.as_deref(),
+                        &target.transport,
+                    )?;
+                    requested_subdomain = Some(info.subdomain);
+                    failed_ws_url = Some(info.ws_url);
+                }
+                Err(error) => {
+                    if !crate::retryable_connect_error(&error) {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(w_util::backoff::backoff_delay(
+                        base_delay, attempt, max_delay,
+                    ))
+                    .await;
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
+            }
+        }
+        if failed_ws_url.is_none() {
+            failed_ws_url = endpoints.iter().find(|url| url.starts_with("ws")).cloned();
         }
 
         let Some((mux, active_endpoint)) = dial_first_available(&endpoints).await else {
@@ -86,7 +120,7 @@ pub async fn run_tunnel_with_options(
                 region_preference: None,
             }),
             protocol: Some(protocol),
-            requested_subdomain: subdomain.map(|s| s.to_string()),
+            requested_subdomain: requested_subdomain.clone(),
         };
 
         let registration = async {
@@ -100,6 +134,7 @@ pub async fn run_tunnel_with_options(
                 public_url,
                 ..
             })) => {
+                failed_session_id = Some(tunnel_id.clone());
                 emit_ready_banner(
                     local_port,
                     protocol,
@@ -235,17 +270,6 @@ async fn dial_endpoint(server_url: &str) -> Result<Arc<Multiplexer>, star_tunnel
             .await
             .map(|transport| Arc::new(Multiplexer::client(transport)))
     }
-}
-
-async fn refresh_connect_endpoints(target: &RefreshTarget) -> anyhow::Result<Vec<String>> {
-    let info = crate::resolve_connect_token(&target.control_url, &target.auth_token).await?;
-    crate::choose_transport_candidates(
-        &info.ws_url,
-        info.tcp_url.as_deref(),
-        info.quic_url.as_deref(),
-        info.kcp_url.as_deref(),
-        &target.transport,
-    )
 }
 
 fn configured_heartbeat_interval() -> Duration {

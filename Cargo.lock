@@ -2762,6 +2762,7 @@ version = "1.0.12"
 dependencies = [
  "bytes",
  "futures-util",
+ "reqwest",
  "serde",
  "serde_json",
  "star-proto",

@@ -31,6 +31,12 @@ pub struct VerifyResp {
     pub lease: Option<star_proto::TunnelLease>,
 }
 
+#[derive(Debug)]
+pub enum LeaseError {
+    Unavailable,
+    Rejected,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HeartbeatResp {
     #[serde(default)]
@@ -69,6 +75,7 @@ impl ControlClient {
             .bearer_auth(&self.token)
             .json(&serde_json::json!({
                 "agent_id": agent_id,
+                "supports_leases": true,
                 "region": region,
                 "l2_domain": l2,
                 "ws_url": transports.ws_url,
@@ -126,6 +133,7 @@ impl ControlClient {
         auth_token: &str,
         subdomain: &str,
         session_id: &str,
+        agent_id: &str,
         protocol: star_proto::message::TunnelProtocol,
         traceparent: Option<&str>,
     ) -> Result<VerifyResp, ()> {
@@ -137,6 +145,7 @@ impl ControlClient {
                 "auth_token": auth_token,
                 "subdomain": subdomain,
                 "session_id": session_id,
+                "agent_id": agent_id,
                 "protocol": protocol,
             }));
         if let Some(value) = traceparent {
@@ -153,7 +162,7 @@ impl ControlClient {
         &self,
         lease: &star_proto::TunnelLease,
         action: &str,
-    ) -> Result<star_proto::TunnelLease, ()> {
+    ) -> Result<star_proto::TunnelLease, LeaseError> {
         let response = self
             .http
             .post(self.url("control/tunnels/lease"))
@@ -161,14 +170,20 @@ impl ControlClient {
             .json(&serde_json::json!({"lease": lease, "action": action}))
             .send()
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| LeaseError::Unavailable)?;
         if !response.status().is_success() {
-            return Err(());
+            return Err(
+                if response.status().is_client_error() && response.status().as_u16() != 429 {
+                    LeaseError::Rejected
+                } else {
+                    LeaseError::Unavailable
+                },
+            );
         }
         let updated = response
             .json::<star_proto::TunnelLease>()
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| LeaseError::Unavailable)?;
         if updated.tunnel_id != lease.tunnel_id
             || updated.generation != lease.generation
             || updated.session_id != lease.session_id
@@ -176,7 +191,7 @@ impl ControlClient {
             || updated.node_id != lease.node_id
             || updated.ttl_secs > 60
         {
-            return Err(());
+            return Err(LeaseError::Rejected);
         }
         Ok(updated)
     }

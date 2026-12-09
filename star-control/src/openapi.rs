@@ -22,6 +22,7 @@ pub async fn handler() -> impl IntoResponse {
                 "wIdBearer": {"type": "http", "scheme": "bearer", "description": "W-ID user access token"},
                 "starSession": {"type": "apiKey", "in": "cookie", "name": "star_session"},
                 "machineBearer": {"type": "http", "scheme": "bearer", "description": "Per-machine token returned once during machine creation"},
+                "routeBearer": {"type":"http","scheme":"bearer","description":"Owner-issued route_ credential scoped to one binding"},
                 "p2pToken": {"type": "apiKey", "in": "header", "name": "X-P2P-Token"}
             },
             "schemas": {
@@ -40,6 +41,163 @@ pub async fn handler() -> impl IntoResponse {
             }
         },
         "paths": {
+            "/v1/tunnels/route-binding": {
+                "post": {
+                    "summary": "Bind one HTTP tunnel to one CDN hostname and an Agent pool",
+                    "description": "Body {auth_token,domain,agents:[node_id],enabled:true}. Tunnel credential authorizes the operation. External tunnels must use the freshly verified W-Domain FQDN. Only online lease-capable Agents with configured dedicated origins are admitted. Generates a new read_token, stored hashed; calling again rotates the reader credential. Static debug credentials cannot bind.",
+                    "responses": {
+                        "200": {
+                            "description": "{tunnel_id,domain,enabled,read_token}; read_token returned once"
+                        },
+                        "400": {
+                            "description": "Unsupported protocol, domain or pool"
+                        },
+                        "403": {
+                            "description": "Permission denied"
+                        },
+                        "503": {
+                            "description": "External authority unavailable"
+                        }
+                    }
+                }
+            },
+            "/v1/routing/snapshot": {
+                "get": {
+                    "summary": "Read one complete owner-authorized binding snapshot",
+                    "security": [
+                        {
+                            "routeBearer": []
+                        }
+                    ],
+                    "description": "Scoped route_ bearer only. Consistent SQLite snapshot with fresh external permission verification. Durable revision increases even for expiry observations. route:null is authoritative unavailability/revocation; transport or permission-service failure is not an empty snapshot. No access to other tunnels or mutation APIs.",
+                    "responses": {
+                        "200": {
+                            "description": "Complete binding snapshot",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "required": [
+                                            "complete",
+                                            "authority_epoch",
+                                            "revision",
+                                            "tunnel_id",
+                                            "domain",
+                                            "route"
+                                        ],
+                                        "properties": {
+                                            "complete": {
+                                                "const": true
+                                            },
+                                            "authority_epoch": {
+                                                "type": "string"
+                                            },
+                                            "revision": {
+                                                "type": "integer",
+                                                "minimum": 1
+                                            },
+                                            "tunnel_id": {
+                                                "type": "integer"
+                                            },
+                                            "domain": {
+                                                "type": "string"
+                                            },
+                                            "route": {
+                                                "oneOf": [
+                                                    {
+                                                        "type": "null"
+                                                    },
+                                                    {
+                                                        "type": "object",
+                                                        "required": [
+                                                            "tunnel_id",
+                                                            "generation",
+                                                            "session_id",
+                                                            "authority_epoch",
+                                                            "node_id",
+                                                            "origin_url",
+                                                            "origin_host",
+                                                            "valid_for_secs"
+                                                        ],
+                                                        "properties": {
+                                                            "session_id": {
+                                                                "type": "string"
+                                                            },
+                                                            "authority_epoch": {
+                                                                "type": "string"
+                                                            },
+                                                            "node_id": {
+                                                                "type": "string"
+                                                            },
+                                                            "origin_url": {
+                                                                "type": "string"
+                                                            },
+                                                            "origin_host": {
+                                                                "type": "string"
+                                                            },
+                                                            "tunnel_id": {
+                                                                "type": "integer",
+                                                                "minimum": 1
+                                                            },
+                                                            "generation": {
+                                                                "type": "integer",
+                                                                "minimum": 1
+                                                            },
+                                                            "valid_for_secs": {
+                                                                "type": "integer",
+                                                                "minimum": 1,
+                                                                "maximum": 55
+                                                            }
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "401": {
+                            "description": "Unknown or rotated scoped token"
+                        },
+                        "503": {
+                            "description": "Authority unavailable; prior lease is not extended"
+                        }
+                    }
+                }
+            },
+            "/v1/agents/{id}/drain": {
+                "post": {
+                    "summary": "Stop renewing and assigning a draining Agent",
+                    "security": [
+                        {
+                            "wIdBearer": []
+                        },
+                        {
+                            "starSession": []
+                        }
+                    ],
+                    "description": "Super-admin only. Body {draining:boolean}. Existing granted leases are not shortened; managed clients re-resolve after they disconnect. No automatic failback.",
+                    "parameters": [
+                        {
+                            "in": "path",
+                            "name": "id",
+                            "required": true,
+                            "schema": {
+                                "type": "string"
+                            }
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "{agent_id,draining}"
+                        },
+                        "403": {
+                            "description": "Admin required"
+                        }
+                    }
+                }
+            },
             "/v1/machines": {
                 "get": {
                     "summary": "List the current user's machines",
@@ -452,7 +610,7 @@ pub async fn handler() -> impl IntoResponse {
             "/v1/connect": {
                 "post": {
                     "summary": "Resolve connection info from a tunnel connection token (no W-ID)",
-                    "description": "Public; no session/agent bearer — the per-tunnel connection token IS the credential. Body {auth_token}. Resolves the tunnel bound to the token, then the online agent that owns it, and returns advertised ws_url plus optional tcp_url/quic_url/kcp_url and the tunnel's subdomain/public_url/protocol. Returns 404 when the token is unknown or the bound agent is offline. The request body and token are never logged.",
+                    "description": "Body {auth_token,failed_ws_url?,failed_session_id?}. Resolves native or configured W-Domain credentials; never marks a session ready. Managed HTTP bindings select only eligible lease-capable Agents and wait for all old grants before migrating. Report failed_ws_url and failed_session_id only after an actual connection failure. A stale session report cannot drain a replacement with a live grant. Failed nodes cool down for 120s, migration spacing is at least 30s, recovered old nodes do not reclaim a healthy owner. Unmanaged tunnels remain fixed. The response includes ws_url, optional tcp_url/quic_url/kcp_url, subdomain/public_url/protocol.",
                     "responses": {
                         "200": {
                             "description": "Connection info",
@@ -474,7 +632,10 @@ pub async fn handler() -> impl IntoResponse {
                                 }
                             }
                         },
-                        "404": { "description": "Unknown token or agent offline" }
+                        "404": { "description": "Unknown token or fixed agent offline" },
+                        "403": { "description": "External permission denied" },
+                        "451": { "description": "Native tunnel suspended or rejected" },
+                        "503": { "description": "Migration waiting or external authority unavailable" }
                     }
                 }
             },
@@ -638,7 +799,7 @@ pub async fn handler() -> impl IntoResponse {
             "/v1/control/tunnels/verify": {
                 "post": {
                     "summary": "Verify a client tunnel token (agent admission)",
-                    "description": "Agent bearer must match the bound node. Body {auth_token, subdomain, protocol, session_id(UUID)} acquires an idempotent pending lease. Response adds lease {tunnel_id,generation,session_id,authority_epoch,node_id,ttl_secs}. TTL is at most 60 seconds; Agents subtract elapsed request time and a 5-second safety margin using a monotonic clock. Omitting session_id is legacy verification, rejected after a tunnel first acquires a lease. Conflicts/restart holdoff return 409; denied credentials return ok:false; wrong Agent returns 401.",
+                    "description": "Agent bearer must match the bound node. Body {agent_id, auth_token, subdomain, protocol, session_id(UUID)} acquires an idempotent pending lease. Response adds lease {tunnel_id,generation,session_id,authority_epoch,node_id,ttl_secs}. TTL is at most 60 seconds; Agents subtract elapsed request time and a 5-second safety margin using a monotonic clock. Omitting session_id is legacy verification, rejected after a tunnel first acquires a lease. Conflicts/restart holdoff return 409; denied credentials return ok:false; wrong Agent returns 401.",
                     "responses": {
                         "200": { "description": "{ok,wid_sub,subdomain,tunnel_id}" },
                         "401": { "description": "Missing or wrong bound-Agent enrollment token" },
@@ -653,7 +814,9 @@ pub async fn handler() -> impl IntoResponse {
                     "responses": {
                         "200": {"description":"Updated lease identity"},
                         "401": {"description":"Wrong Agent bearer"},
-                        "409": {"description":"Stale, expired or revoked session"}
+                        "409": {"description":"Stale, expired or revoked session"},
+                        "403": {"description":"External permission denied; terminate session"},
+                        "503": {"description":"Authority temporarily unavailable; do not extend the current lease"}
                     }
                 }
             },

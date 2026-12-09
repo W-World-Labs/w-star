@@ -22,6 +22,8 @@ use crate::WebState;
 /// An online agent as tracked in memory by the control plane.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentNode {
+    #[serde(default)]
+    pub supports_leases: bool,
     pub agent_id: String,
     pub region: String,
     pub l2_domain: String,
@@ -69,9 +71,9 @@ pub struct PendingMachineConnect {
 /// Control plane state: registry of online agents + P2P signaling hub + machine wakeups.
 pub struct ControlPlane {
     /// Single-writer lease transitions; SQLite still guards every identity update.
-    lease_lock: tokio::sync::Mutex<()>,
-    lease_epoch: String,
-    lease_started: Instant,
+    pub(crate) lease_lock: tokio::sync::Mutex<()>,
+    pub(crate) lease_epoch: String,
+    pub(crate) lease_started: Instant,
     lease_wall_start: i64,
     agents: DashMap<String, AgentNode>,
     /// Optional debug bearer accepted on agent endpoints when set (legacy/offline).
@@ -401,6 +403,8 @@ pub async fn handle_list_agents(
 
 #[derive(Debug, Deserialize)]
 pub struct RegisterAgentRequest {
+    #[serde(default)]
+    pub supports_leases: bool,
     pub agent_id: String,
     pub region: String,
     pub l2_domain: String,
@@ -452,6 +456,7 @@ pub async fn handle_register_agent(
             .into_response();
     }
     st.cp.register_agent(AgentNode {
+        supports_leases: body.supports_leases,
         agent_id: body.agent_id.clone(),
         region: body.region.clone(),
         l2_domain: body.l2_domain.clone(),
@@ -523,6 +528,7 @@ pub async fn handle_heartbeat_agent(
 
 #[derive(Debug, Deserialize)]
 pub struct VerifyRequest {
+    pub agent_id: Option<String>,
     pub auth_token: String,
     pub subdomain: String,
     pub session_id: Option<String>,
@@ -536,7 +542,27 @@ pub async fn handle_verify(
     Json(body): Json<VerifyRequest>,
 ) -> impl IntoResponse {
     let now = crate::auth::now_secs_pub();
-    match st.db.find_tunnel_by_token(&body.auth_token).await {
+    let resolved = st.db.find_tunnel_by_token(&body.auth_token).await;
+    let resolved = match resolved {
+        Ok(None) if body.agent_id.is_some() => {
+            let id = body.agent_id.as_deref().unwrap();
+            if !agent_token_ok(&st, id, &headers).await {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            match crate::ownership::resolve_token(&st, &body.auth_token, Some(id)).await {
+                Ok(t) => Ok(Some(t)),
+                Err((status, body))
+                    if status == StatusCode::SERVICE_UNAVAILABLE
+                        || status == StatusCode::CONFLICT =>
+                {
+                    return (status, body).into_response();
+                }
+                Err(_) => return Json(serde_json::json!({"ok":false})).into_response(),
+            }
+        }
+        other => other,
+    };
+    match resolved {
         Ok(Some(t)) if t.subdomain == body.subdomain => {
             // A tunnel credential does not authorize another Agent to host it.
             // Use the durable binding, just as heartbeat and audit ingestion do.
@@ -559,6 +585,12 @@ pub async fn handle_verify(
                     "error": t.review_status,
                 }))
                 .into_response();
+            }
+            if let Err((status, body)) = crate::ownership::renewal_allowed(&st, &t).await {
+                if status == StatusCode::FORBIDDEN {
+                    return Json(serde_json::json!({"ok":false})).into_response();
+                }
+                return (status, body).into_response();
             }
             let lease = if let Some(session_id) = body.session_id {
                 if body.protocol.as_deref() != Some(t.protocol.as_str())
@@ -641,7 +673,7 @@ impl LeaseRow {
 
 impl ControlPlane {
     // Persistent timestamps advance from a monotonic clock within this process.
-    fn lease_now(&self) -> i64 {
+    pub(crate) fn lease_now(&self) -> i64 {
         self.lease_wall_start
             .saturating_add(self.lease_started.elapsed().as_secs() as i64)
     }
@@ -700,13 +732,13 @@ async fn acquire_lease(
     };
     let expires = (now + LEASE_TTL_SECS as i64).min(tunnel.expires_at.unwrap_or(i64::MAX));
     let inserted = sqlx::query(
-        "INSERT INTO tunnel_sessions (tunnel_id, generation, session_id, authority_epoch, node_id, expires_at, state)
-         SELECT id, ?, ?, ?, node_id, ?, 'pending' FROM tunnels
+        "INSERT INTO tunnel_sessions (tunnel_id, generation, session_id, authority_epoch, node_id, expires_at, state, credential_hash)
+         SELECT id, ?, ?, ?, node_id, ?, 'pending', ? FROM tunnels
          WHERE id = ? AND node_id = ? AND auth_token = ?
            AND review_status IN ('approved', 'unreviewed', 'manual_review', 'active')
            AND (is_temporary = 0 OR expires_at > ?)
          ON CONFLICT DO NOTHING",
-    ).bind(generation).bind(session_id).bind(&st.cp.lease_epoch).bind(expires)
+    ).bind(generation).bind(session_id).bind(&st.cp.lease_epoch).bind(expires).bind(sha256_hex(tunnel.auth_token.as_deref().unwrap_or("")))
         .bind(tunnel.id).bind(&tunnel.node_id).bind(&tunnel.auth_token).bind(now)
         .execute(&mut *tx).await?.rows_affected();
     tx.commit().await?;
@@ -744,12 +776,23 @@ pub async fn handle_lease(
     if !agent_token_ok(&st, &lease.node_id, &headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let release = matches!(body.action, LeaseAction::Release);
+    let mut credential = String::new();
+    if !release {
+        let tunnel = match st.db.find_tunnel_by_id(lease.tunnel_id).await {
+            Ok(Some(t)) => t,
+            _ => return StatusCode::CONFLICT.into_response(),
+        };
+        if let Err(error) = crate::ownership::renewal_allowed(&st, &tunnel).await {
+            return error.into_response();
+        }
+        credential = tunnel.auth_token.unwrap_or_default();
+    }
     let _guard = st.cp.lease_lock.lock().await;
     if lease.authority_epoch != st.cp.lease_epoch {
         return StatusCode::CONFLICT.into_response();
     }
     let now = st.cp.lease_now();
-    let release = matches!(body.action, LeaseAction::Release);
     let state = if release { "released" } else { "ready" };
     let result = sqlx::query_as::<_, LeaseRow>(
         "UPDATE tunnel_sessions SET state = ?, expires_at = CASE WHEN ? THEN ? ELSE MIN(?,
@@ -758,13 +801,16 @@ pub async fn handle_lease(
            AND generation = (SELECT MAX(generation) FROM tunnel_sessions WHERE tunnel_id = ?)
            AND state != 'released' AND expires_at > ?
            AND (? OR state = 'ready' OR ?)
+           AND (? OR credential_hash = ?)
            AND (? OR EXISTS (SELECT 1 FROM tunnels WHERE id = tunnel_sessions.tunnel_id
               AND node_id = tunnel_sessions.node_id AND review_status IN ('approved','unreviewed','manual_review','active')
+              AND auth_token = ?
               AND (is_temporary = 0 OR expires_at > ?)))
          RETURNING *",
     ).bind(state).bind(release).bind(now).bind(now + LEASE_TTL_SECS as i64).bind(now + LEASE_TTL_SECS as i64)
         .bind(lease.tunnel_id).bind(lease.generation).bind(&lease.session_id).bind(&lease.authority_epoch).bind(&lease.node_id)
-        .bind(lease.tunnel_id).bind(now).bind(release).bind(matches!(body.action, LeaseAction::Ready)).bind(release).bind(now)
+        .bind(lease.tunnel_id).bind(now).bind(release).bind(matches!(body.action, LeaseAction::Ready))
+        .bind(release).bind(sha256_hex(&credential)).bind(release).bind(&credential).bind(now)
         .fetch_optional(&st.db.pool).await;
     match result {
         Ok(Some(row)) => Json(row.identity(now)).into_response(),
@@ -933,6 +979,7 @@ mod tests {
     fn select_best_agent_prefers_quic_low_load_and_low_p99() {
         let cp = ControlPlane::new(None);
         cp.register_agent(AgentNode {
+            supports_leases: true,
             agent_id: "ws-heavy".into(),
             region: "cn-east".into(),
             l2_domain: "a.example".into(),
@@ -947,6 +994,7 @@ mod tests {
             last_heartbeat: None,
         });
         cp.register_agent(AgentNode {
+            supports_leases: true,
             agent_id: "quic-fast".into(),
             region: "cn-east".into(),
             l2_domain: "b.example".into(),
@@ -961,6 +1009,7 @@ mod tests {
             last_heartbeat: None,
         });
         cp.register_agent(AgentNode {
+            supports_leases: true,
             agent_id: "us-west-1".into(),
             region: "us-west".into(),
             l2_domain: "c.example".into(),

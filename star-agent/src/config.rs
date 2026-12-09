@@ -50,12 +50,6 @@ pub struct AgentConfig {
     /// STAR_AGENT_STATIC_TOKENS — debug fallback admission tokens (default empty =
     /// control-verify only).
     pub allow_static_tokens: Vec<String>,
-    /// STAR_AUTHORITY_URL — W-Domain public API origin. Empty keeps the existing
-    /// star-control/static-token admission path.
-    pub authority_url: Option<String>,
-    /// STAR_AUTHORITY_BEARER_TOKEN — W-ID bearer token used when calling the
-    /// W-Domain tunnel-claim Open API.
-    pub authority_bearer_token: Option<String>,
     /// Liveness timeout (secs) for the local tunnel expiry loop. Default 90.
     pub heartbeat_timeout_secs: u64,
     /// Optional ISP/carrier tag (e.g. "bgp", "ct", "cu", "cm") advertised to control.
@@ -104,14 +98,6 @@ impl AgentConfig {
                         .collect()
                 })
                 .unwrap_or_default(),
-            authority_url: std::env::var("STAR_AUTHORITY_URL")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            authority_bearer_token: std::env::var("STAR_AUTHORITY_BEARER_TOKEN")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
             heartbeat_timeout_secs: env_or("STAR_AGENT_HEARTBEAT_TIMEOUT", "90")
                 .parse()
                 .unwrap_or(90),
@@ -154,21 +140,5 @@ mod tests {
         assert!(c.kcp_cert_file.is_none());
         assert!(c.kcp_key_file.is_none());
         assert_eq!(c.heartbeat_secs, 15);
-    }
-
-    #[test]
-    fn from_env_reads_open_api_authority_config() {
-        unsafe {
-            std::env::set_var("STAR_AUTHORITY_URL", "https://domain.example/");
-            std::env::set_var("STAR_AUTHORITY_BEARER_TOKEN", "wid-token");
-        }
-        let c = AgentConfig::from_env();
-        unsafe {
-            std::env::remove_var("STAR_AUTHORITY_URL");
-            std::env::remove_var("STAR_AUTHORITY_BEARER_TOKEN");
-        }
-
-        assert_eq!(c.authority_url.as_deref(), Some("https://domain.example/"));
-        assert_eq!(c.authority_bearer_token.as_deref(), Some("wid-token"));
     }
 }
